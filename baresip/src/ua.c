@@ -388,10 +388,12 @@ static void call_event_handler(struct call *call, enum call_event ev,
 		}
 		break;
 
-	case CALL_EVENT_TRANSFER_FAILED:
-		ua_printf(ua, "Call transfer failed: %s\n", peeruri);
-		ua_event(ua, UA_EVENT_CALL_TRANSFER_FAILED, call, "%s", peeruri);
+	case CALL_EVENT_TRANSFER_FAILED: {
+		const char *msg = (str && str[0]) ? str : peeruri;
+		ua_printf(ua, "Call transfer failed: %s\n", msg);
+		ua_event(ua, UA_EVENT_CALL_TRANSFER_FAILED, call, "%s", msg);
 		break;
+	}
 
 	case CALL_EVENT_REINVITE_RECEIVED:
 		ua_event(ua, UA_EVENT_CALL_REINVITE_RECEIVED, call, "%s", peeruri);

@@ -9,3 +9,13 @@
 *.depend
 tSIP.todo
 .i18n-editor-metadata
+
+# Modernization CMake & WinUI 3 build outputs
+build_m1/
+tsip_winui/build_winui/
+tsip_winui/obj/
+tsip_winui/Generated Files/
+tsip_winui/*.user
+packages/
+.vs/
+x64/

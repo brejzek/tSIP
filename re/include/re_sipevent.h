@@ -125,6 +125,8 @@ int sipevent_fork(struct sipsub **subp, struct sipsub *osub,
 		  sipsub_notify_h *notifyh, sipsub_close_h *closeh,
 		  void *arg);
 
+bool sipsub_is_subscribed(const struct sipsub *sub);
+
 typedef int (sipevent_unsolicited_notify_h)(struct sipevent_sock *sock,
 	const struct sip_msg *msg);
 

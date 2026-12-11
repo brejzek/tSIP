@@ -1,0 +1,1461 @@
+#include "tsip_core.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+#include <cstdint>
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDBOOL_H 1
+#ifndef __ssize_t_defined
+typedef intptr_t ssize_t;
+#define __ssize_t_defined
+#endif
+
+#include <re.h>
+#define DEBUG_MODULE "tsip_core"
+#define DEBUG_LEVEL 5
+#include <re_dbg.h>
+#include <rem.h>
+#include <baresip.h>
+#include "baresip_dialog_info_status.h"
+#include "baresip_presence_status.h"
+
+extern "C" {
+#include "dialog_info.h"
+#include "presence.h"
+extern const struct mod_export *mod_table[];
+}
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+void copy_str(char *dst, size_t dst_size, const char *src) {
+	if (!dst || dst_size == 0)
+		return;
+	if (!src) {
+		dst[0] = '\0';
+		return;
+	}
+	std::strncpy(dst, src, dst_size - 1);
+	dst[dst_size - 1] = '\0';
+}
+
+const char *transport_str(tsip_transport_t t) {
+	switch (t) {
+	case TSIP_TRANSPORT_TLS:
+		return "tls";
+	case TSIP_TRANSPORT_TCP:
+		return "tcp";
+	case TSIP_TRANSPORT_UDP:
+	default:
+		return "udp";
+	}
+}
+
+std::string resolve_default_route_ip(const std::string &server_host_port) {
+	if (server_host_port.empty())
+		return "";
+	std::string host = server_host_port;
+	std::string port = "5060";
+	size_t colon = host.rfind(':');
+	if (colon != std::string::npos && host.find(']') == std::string::npos) {
+		port = host.substr(colon + 1);
+		host = host.substr(0, colon);
+	}
+
+	struct addrinfo hints{}, *res = nullptr;
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+		return "";
+	}
+
+	std::string out_ip;
+#ifdef _WIN32
+	SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s != INVALID_SOCKET) {
+#else
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s >= 0) {
+#endif
+		if (connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
+			struct sockaddr_in local{};
+#ifdef _WIN32
+			int len = sizeof(local);
+#else
+			socklen_t len = sizeof(local);
+#endif
+			if (getsockname(s, reinterpret_cast<struct sockaddr *>(&local), &len) == 0) {
+				char buf[INET_ADDRSTRLEN] = {};
+				if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+					out_ip = buf;
+				}
+			}
+		}
+#ifdef _WIN32
+		closesocket(s);
+#else
+		close(s);
+#endif
+	}
+	freeaddrinfo(res);
+	return out_ip;
+}
+
+std::string redact_sensitive_lines(const char *p, size_t len) {
+	std::string s(p, len);
+	static const char *const headers[] = {
+		"Authorization:",
+		"Proxy-Authorization:"
+	};
+	for (const char *hdr : headers) {
+		size_t pos = 0;
+		while ((pos = s.find(hdr, pos)) != std::string::npos) {
+			size_t line_end = s.find('\n', pos);
+			if (line_end == std::string::npos) {
+				s.replace(pos + std::strlen(hdr), s.size() - (pos + std::strlen(hdr)), " [REDACTED]");
+				break;
+			}
+			s.replace(pos + std::strlen(hdr), line_end - (pos + std::strlen(hdr)), " [REDACTED]");
+			pos = line_end + 1;
+		}
+	}
+	static const char *const kvs[] = {
+		"password=",
+		"secret="
+	};
+	for (const char *kv : kvs) {
+		size_t kvlen = std::strlen(kv);
+		size_t pos = 0;
+		while ((pos = s.find(kv, pos)) != std::string::npos) {
+			size_t val_start = pos + kvlen;
+			size_t val_end = s.find_first_of(" \t\r\n;&>\"", val_start);
+			if (val_end == std::string::npos)
+				val_end = s.size();
+			s.replace(val_start, val_end - val_start, "[REDACTED]");
+			pos = val_start + 10;
+		}
+	}
+	return s;
+}
+
+void format_sa_str(const struct sa *addr, char *dst, size_t dst_size) {
+	if (!dst || dst_size == 0)
+		return;
+	dst[0] = '\0';
+	if (!addr || !sa_isset(addr, SA_ALL))
+		return;
+	re_snprintf(dst, dst_size, "%J", addr);
+}
+
+void format_local_rtp_str(const struct sa *laddr, char *dst, size_t dst_size) {
+	if (!dst || dst_size == 0)
+		return;
+	dst[0] = '\0';
+	if (!laddr || !sa_isset(laddr, SA_PORT))
+		return;
+	if (sa_isset(laddr, SA_ADDR)) {
+		re_snprintf(dst, dst_size, "%J", laddr);
+		return;
+	}
+	const struct sa *net_addr = net_laddr_af(sa_af(laddr));
+	if (net_addr && sa_isset(net_addr, SA_ADDR)) {
+		struct sa combined {};
+		sa_cpy(&combined, net_addr);
+		sa_set_port(&combined, sa_port(laddr));
+		re_snprintf(dst, dst_size, "%J", &combined);
+	} else {
+		re_snprintf(dst, dst_size, "%J", laddr);
+	}
+}
+
+enum cmd_id {
+	CMD_STOP = 1,
+	CMD_FORCE_STOP = 2,
+	CMD_REGISTER = 3,
+	CMD_UNREGISTER = 4,
+	CMD_RESET_TRANSPORT = 5,
+	CMD_DIAL = 6,
+	CMD_ANSWER = 7,
+	CMD_HANGUP = 8,
+	CMD_HOLD = 9,
+	CMD_TRANSFER_BLIND = 10,
+	CMD_TRANSFER_ATTENDED = 11,
+	CMD_SEND_DTMF = 12,
+	CMD_MUTE = 13,
+	CMD_SET_AUDIO_DEVICES = 14,
+	CMD_SET_SIP_TRACE = 15,
+	CMD_GET_CALL_DIAGNOSTICS = 16
+};
+
+struct core_cmd {
+	cmd_id id;
+	int account_id;
+	uint32_t call_uid;
+	uint32_t replace_call_uid;
+	int int_arg;
+	std::string str_arg;
+	std::string str_arg2;
+	std::string str_arg3;
+	std::string str_arg4;
+};
+
+struct owned_account {
+	std::string server;
+	std::string outbound_proxy;
+	std::string user;
+	std::string auth_user;
+	std::string password;
+	std::string display_name;
+	tsip_transport_t transport;
+	int reg_expires;
+};
+
+struct owned_blf {
+	int account_id;
+	std::string extension;
+	int expires;
+};
+
+} // namespace
+
+struct tsip_core {
+	std::string user_agent;
+	std::string bind_addr;
+	std::string audio_src_mod;
+	std::string audio_play_mod;
+	std::string audio_src_dev;
+	std::string audio_play_dev;
+	std::vector<owned_account> accounts;
+	std::vector<owned_blf> blf_contacts;
+	std::atomic<bool> log_sip{false};
+	tsip_event_callback_t on_event{nullptr};
+	void *user_data{nullptr};
+
+	std::thread worker;
+	std::atomic<bool> running{false};
+	std::atomic<bool> stop_requested{false};
+	std::atomic<uint32_t> next_call_uid{1};
+	std::mutex state_mutex;
+	std::condition_variable state_cv;
+
+	std::mutex cmd_mutex;
+	std::deque<core_cmd> cmd_queue;
+	struct mqueue *mq{nullptr};
+
+	// Protected by calls_mutex for cross-thread audio error lookups; mutated only on worker thread:
+	int current_alloc_account_id{-1};
+	std::vector<struct ua *> uas;
+	std::vector<bool> had_reg_failure;
+	std::mutex calls_mutex;
+	std::map<uint32_t, struct call *> calls;
+	struct tmr dtmf_tmr{};
+	uint32_t dtmf_call_uid{0};
+};
+
+static std::mutex g_core_mutex;
+static std::atomic<tsip_core *> g_active_core{nullptr};
+
+static void emit_event(tsip_core *core, const tsip_event_t &ev) {
+	if (core && core->on_event) {
+		core->on_event(&ev, core->user_data);
+	}
+}
+
+static void emit_app_state(tsip_core *core, tsip_app_state_t st, int err_code) {
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_APP_STATE;
+	ev.data.app.state = st;
+	ev.data.app.err_code = err_code;
+	emit_event(core, ev);
+}
+
+static void emit_log(tsip_core *core, int level, const char *msg) {
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_LOG;
+	ev.data.log.level = level;
+	copy_str(ev.data.log.message, sizeof(ev.data.log.message), msg);
+	emit_event(core, ev);
+}
+
+static int account_index_for_ua(tsip_core *core, const struct ua *ua) {
+	if (!core || !ua)
+		return -1;
+	for (size_t i = 0; i < core->uas.size(); ++i) {
+		if (core->uas[i] == ua)
+			return static_cast<int>(i);
+	}
+	if (core->current_alloc_account_id >= 0)
+		return core->current_alloc_account_id;
+	return -1;
+}
+
+static uint32_t uid_for_call(tsip_core *core, const struct call *call) {
+	if (!core || !call)
+		return 0;
+	std::lock_guard<std::mutex> lock(core->calls_mutex);
+	for (const auto &kv : core->calls) {
+		if (kv.second == call)
+			return kv.first;
+	}
+	return 0;
+}
+
+static struct call *find_call(tsip_core *core, uint32_t uid) {
+	if (!core || uid == 0)
+		return nullptr;
+	std::lock_guard<std::mutex> lock(core->calls_mutex);
+	auto it = core->calls.find(uid);
+	return (it != core->calls.end()) ? it->second : nullptr;
+}
+
+static void on_dtmf_release_tmr(void *arg) {
+	tsip_core *core = static_cast<tsip_core *>(arg);
+	if (!core || core->dtmf_call_uid == 0)
+		return;
+	struct call *c = find_call(core, core->dtmf_call_uid);
+	core->dtmf_call_uid = 0;
+	if (c) {
+		call_send_digit(c, 0);
+	}
+}
+
+static void emit_audio_error(tsip_core *core, uint32_t call_uid, int err_code, int is_capture, const char *msg) {
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_AUDIO_ERROR;
+	ev.data.audio_err.call_uid = call_uid;
+	ev.data.audio_err.err_code = err_code;
+	ev.data.audio_err.is_capture = is_capture;
+	copy_str(ev.data.audio_err.message, sizeof(ev.data.audio_err.message), msg);
+	emit_event(core, ev);
+}
+
+static void emit_transfer_state(tsip_core *core, uint32_t call_uid, tsip_transfer_state_t st, int sip_code, const char *reason) {
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_TRANSFER_STATE;
+	ev.data.transfer.call_uid = call_uid;
+	ev.data.transfer.state = st;
+	ev.data.transfer.sip_code = sip_code;
+	copy_str(ev.data.transfer.reason, sizeof(ev.data.transfer.reason), reason);
+	emit_event(core, ev);
+}
+
+static void process_cmd(tsip_core *core, const core_cmd &cmd) {
+	switch (cmd.id) {
+	case CMD_STOP:
+		emit_log(core, DBG_INFO, "[BLF] Closing subscriptions");
+		dialog_info_subscriber_close();
+		presence_subscriber_close();
+		ua_stop_all(false);
+		break;
+
+	case CMD_FORCE_STOP:
+		ua_stop_all(true);
+		re_cancel();
+		break;
+
+	case CMD_REGISTER:
+		if (cmd.account_id >= 0 && static_cast<size_t>(cmd.account_id) < core->uas.size() &&
+		    core->uas[cmd.account_id]) {
+			ua_reregister(core->uas[cmd.account_id]);
+		}
+		break;
+
+	case CMD_UNREGISTER:
+		if (cmd.account_id >= 0 && static_cast<size_t>(cmd.account_id) < core->uas.size() &&
+		    core->uas[cmd.account_id]) {
+			ua_unregister(core->uas[cmd.account_id]);
+		}
+		break;
+
+	case CMD_RESET_TRANSPORT:
+		uag_reset_transp(true, true);
+		emit_log(core, DBG_INFO, "[BLF] Resubscribing contacts (transport reset)");
+		dialog_info_subscriber_resubscribe();
+		break;
+
+	case CMD_DIAL: {
+		std::string dialLog = "[CALL] Dial queued uid=" + std::to_string(cmd.call_uid) +
+		                      " acc=" + std::to_string(cmd.account_id) +
+		                      " target=" + cmd.str_arg;
+		emit_log(core, DBG_INFO, dialLog.c_str());
+		if (cmd.account_id >= 0 && static_cast<size_t>(cmd.account_id) < core->uas.size() &&
+		    core->uas[cmd.account_id]) {
+			struct call *new_call = nullptr;
+			int err = ua_connect(core->uas[cmd.account_id], cmd.call_uid, &new_call, nullptr,
+			                     cmd.str_arg.c_str(), nullptr, VIDMODE_OFF, nullptr, "");
+			if (err == 0 && new_call) {
+				std::lock_guard<std::mutex> lock(core->calls_mutex);
+				core->calls[cmd.call_uid] = new_call;
+			} else {
+				tsip_event_t ev{};
+				ev.type = TSIP_EVENT_CALL_STATE;
+				ev.data.call.call_uid = cmd.call_uid;
+				ev.data.call.account_id = cmd.account_id;
+				ev.data.call.state = TSIP_CALL_CLOSED;
+				std::string msg = "Dial failed (err=" + std::to_string(err) + ")";
+				copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), msg.c_str());
+				emit_event(core, ev);
+			}
+		} else {
+			tsip_event_t ev{};
+			ev.type = TSIP_EVENT_CALL_STATE;
+			ev.data.call.call_uid = cmd.call_uid;
+			ev.data.call.account_id = cmd.account_id;
+			ev.data.call.state = TSIP_CALL_CLOSED;
+			copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), "Dial failed: account unavailable");
+			emit_event(core, ev);
+		}
+		break;
+	}
+
+	case CMD_ANSWER: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (c) {
+			ua_answer(call_get_ua(c), c, nullptr, nullptr, VIDMODE_OFF, nullptr);
+		}
+		break;
+	}
+
+	case CMD_HANGUP: {
+		struct call *c = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(core->calls_mutex);
+			auto it = core->calls.find(cmd.call_uid);
+			if (it != core->calls.end()) {
+				c = it->second;
+				core->calls.erase(it);
+			}
+		}
+		if (!c) {
+			std::string msg = "[CALL] Local hangup ignored: uid=" + std::to_string(cmd.call_uid) + " already closed";
+			emit_log(core, DBG_INFO, msg.c_str());
+			break;
+		}
+		if (core->dtmf_call_uid == cmd.call_uid) {
+			tmr_cancel(&core->dtmf_tmr);
+			core->dtmf_call_uid = 0;
+		}
+		struct ua *ua = call_get_ua(c);
+		const int acc_id = account_index_for_ua(core, ua);
+		const std::string peer = call_peeruri(c) ? call_peeruri(c) : "";
+		const std::string peer_disp = call_peername(c) ? call_peername(c) : "";
+		const uint16_t scode = static_cast<uint16_t>(cmd.int_arg);
+		const std::string reason = !cmd.str_arg.empty()
+		                               ? cmd.str_arg
+		                               : (scode >= 400 ? "Rejected" : "Local hangup");
+		std::string hangupLog = "[CALL] Local hangup signaling uid=" + std::to_string(cmd.call_uid) +
+		                        " peer=" + peer +
+		                        " code=" + std::to_string(scode) +
+		                        " reason=" + reason;
+		emit_log(core, DBG_INFO, hangupLog.c_str());
+
+		ua_hangup(ua, c, scode, cmd.str_arg.empty() ? nullptr : cmd.str_arg.c_str());
+
+		tsip_event_t ev{};
+		ev.type = TSIP_EVENT_CALL_STATE;
+		ev.data.call.call_uid = cmd.call_uid;
+		ev.data.call.account_id = acc_id;
+		ev.data.call.state = TSIP_CALL_CLOSED;
+		ev.data.call.sip_code = scode;
+		copy_str(ev.data.call.peer, sizeof(ev.data.call.peer), peer.c_str());
+		copy_str(ev.data.call.peer_display, sizeof(ev.data.call.peer_display), peer_disp.c_str());
+		copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), reason.c_str());
+		emit_event(core, ev);
+
+		std::string rmLog = "[CALL] Call removed uid=" + std::to_string(cmd.call_uid) + " (local hangup complete)";
+		emit_log(core, DBG_INFO, rmLog.c_str());
+		break;
+	}
+
+	case CMD_HOLD: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (c) {
+			call_hold(c, cmd.int_arg != 0);
+		}
+		break;
+	}
+
+	case CMD_TRANSFER_BLIND: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (c) {
+			int err = call_transfer(c, cmd.str_arg.c_str());
+			if (err == 0) {
+				emit_transfer_state(core, cmd.call_uid, TSIP_TRANSFER_IN_PROGRESS, 0, "Transfer initiated");
+			} else {
+				std::string msg = "Transfer failed to start (err=" + std::to_string(err) + ")";
+				emit_transfer_state(core, cmd.call_uid, TSIP_TRANSFER_FAILED, 0, msg.c_str());
+			}
+		}
+		break;
+	}
+
+	case CMD_TRANSFER_ATTENDED: {
+		struct call *c = find_call(core, cmd.call_uid);
+		struct call *rc = find_call(core, cmd.replace_call_uid);
+		if (c && rc) {
+			int err = call_replace_transfer(c, rc);
+			if (err == 0) {
+				emit_transfer_state(core, cmd.call_uid, TSIP_TRANSFER_IN_PROGRESS, 0, "Attended transfer initiated");
+			} else {
+				std::string msg = "Attended transfer failed to start (err=" + std::to_string(err) + ")";
+				emit_transfer_state(core, cmd.call_uid, TSIP_TRANSFER_FAILED, 0, msg.c_str());
+			}
+		} else {
+			emit_transfer_state(core, cmd.call_uid, TSIP_TRANSFER_FAILED, 0, "Attended transfer unavailable: call not found");
+		}
+		break;
+	}
+
+	case CMD_SEND_DTMF: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (c) {
+			tmr_cancel(&core->dtmf_tmr);
+			if (call_send_digit(c, static_cast<char>(cmd.int_arg)) == 0) {
+				core->dtmf_call_uid = cmd.call_uid;
+				tmr_start(&core->dtmf_tmr, 120, on_dtmf_release_tmr, core);
+			}
+		}
+		break;
+	}
+
+	case CMD_MUTE: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (c) {
+			struct audio *a = call_audio(c);
+			if (a) {
+				audio_mute(a, cmd.int_arg != 0);
+			}
+		}
+		break;
+	}
+
+	case CMD_SET_AUDIO_DEVICES: {
+		if (!cmd.str_arg.empty())
+			core->audio_src_mod = cmd.str_arg;
+		core->audio_src_dev = cmd.str_arg2;
+		if (!cmd.str_arg3.empty())
+			core->audio_play_mod = cmd.str_arg3;
+		core->audio_play_dev = cmd.str_arg4;
+
+		struct config *cfg = conf_config();
+		if (cfg) {
+			if (!core->audio_src_mod.empty())
+				copy_str(cfg->audio.src_mod, sizeof(cfg->audio.src_mod), core->audio_src_mod.c_str());
+			copy_str(cfg->audio.src_dev, sizeof(cfg->audio.src_dev), core->audio_src_dev.c_str());
+			if (!core->audio_play_mod.empty())
+				copy_str(cfg->audio.play_mod, sizeof(cfg->audio.play_mod), core->audio_play_mod.c_str());
+			copy_str(cfg->audio.play_dev, sizeof(cfg->audio.play_dev), core->audio_play_dev.c_str());
+		}
+
+		std::vector<std::pair<uint32_t, struct call *>> active;
+		{
+			std::lock_guard<std::mutex> lock(core->calls_mutex);
+			active.assign(core->calls.begin(), core->calls.end());
+		}
+		for (const auto &kv : active) {
+			struct audio *a = call_audio(kv.second);
+			if (!a)
+				continue;
+			const char *smod = cfg ? cfg->audio.src_mod : core->audio_src_mod.c_str();
+			const char *sdev = core->audio_src_dev.c_str();
+			const char *pmod = cfg ? cfg->audio.play_mod : core->audio_play_mod.c_str();
+			const char *pdev = core->audio_play_dev.c_str();
+
+			audio_set_tx_device(a, smod, sdev);
+			int tx_err = audio_set_source(a, smod, sdev);
+			if (tx_err != 0) {
+				std::string msg = "Microphone failed to initialize (" + std::string(smod) + ": err=" + std::to_string(tx_err) + ")";
+				emit_audio_error(core, kv.first, tx_err, 1, msg.c_str());
+			} else {
+				emit_audio_error(core, kv.first, 0, 1, "Microphone active");
+			}
+
+			audio_set_rx_device(a, pmod, pdev);
+			int rx_err = audio_set_player(a, pmod, pdev);
+			if (rx_err != 0) {
+				std::string msg = "Speaker failed to initialize (" + std::string(pmod) + ": err=" + std::to_string(rx_err) + ")";
+				emit_audio_error(core, kv.first, rx_err, 0, msg.c_str());
+			} else {
+				emit_audio_error(core, kv.first, 0, 0, "Speaker active");
+			}
+		}
+		break;
+	}
+
+	case CMD_SET_SIP_TRACE:
+		core->log_sip.store(cmd.int_arg != 0, std::memory_order_release);
+		ua_log_messages(cmd.int_arg != 0, false);
+		break;
+
+	case CMD_GET_CALL_DIAGNOSTICS: {
+		struct call *c = find_call(core, cmd.call_uid);
+		if (!c)
+			break;
+		tsip_event_t ev{};
+		ev.type = TSIP_EVENT_CALL_DIAGNOSTICS;
+		ev.data.diag.call_uid = cmd.call_uid;
+
+		struct rtp_summary sum{};
+		if (call_rtp_summary(c, &sum) == 0) {
+			ev.data.diag.tx_packets = sum.tx_packets;
+			ev.data.diag.rx_packets = sum.rx_packets;
+			ev.data.diag.tx_bytes = sum.tx_bytes;
+			ev.data.diag.rx_bytes = sum.rx_bytes;
+			ev.data.diag.rtcp_valid = sum.rtcp_valid ? 1 : 0;
+			ev.data.diag.rx_lost = sum.rtcp_rx_lost;
+			ev.data.diag.tx_lost = sum.rtcp_tx_lost;
+			ev.data.diag.rx_jitter_us = sum.rtcp_rx_jitter_us;
+			ev.data.diag.tx_jitter_us = sum.rtcp_tx_jitter_us;
+			ev.data.diag.jbuf_lost = sum.jbuf_valid ? sum.jbuf_lost : 0;
+		}
+
+		struct audio *a = call_audio(c);
+		if (a) {
+			copy_str(ev.data.diag.tx_codec, sizeof(ev.data.diag.tx_codec), audio_get_tx_aucodec_name(a));
+			copy_str(ev.data.diag.rx_codec, sizeof(ev.data.diag.rx_codec), audio_get_rx_aucodec_name(a));
+			ev.data.diag.tx_audio_active = audio_has_active_source(a) ? 1 : 0;
+			ev.data.diag.rx_audio_active = audio_has_active_player(a) ? 1 : 0;
+			struct stream *st = audio_strm(a);
+			if (st) {
+				format_local_rtp_str(stream_laddr(st), ev.data.diag.local_rtp, sizeof(ev.data.diag.local_rtp));
+				struct sdp_media *sdp = stream_sdpmedia(st);
+				if (sdp) {
+					format_sa_str(sdp_media_raddr(sdp), ev.data.diag.remote_rtp, sizeof(ev.data.diag.remote_rtp));
+				}
+			}
+		}
+		emit_event(core, ev);
+		break;
+	}
+	}
+}
+
+extern "C" {
+
+static void on_re_print(int level, const char *p) {
+	tsip_core *core = g_active_core.load(std::memory_order_acquire);
+	if (core && p && p[0]) {
+		std::string msg = redact_sensitive_lines(p, std::strlen(p));
+		emit_log(core, level, msg.c_str());
+	}
+}
+
+static void on_re_dbg(int level, const char *p, size_t len, void *arg) {
+	(void)arg;
+	tsip_core *core = g_active_core.load(std::memory_order_acquire);
+	if (core && p && len > 0) {
+		std::string msg = redact_sensitive_lines(p, len);
+		emit_log(core, level, msg.c_str());
+	}
+}
+
+static int blf_priority(enum dialog_info_status s) {
+	switch (s) {
+	case DIALOG_INFO_EARLY: return 3;
+	case DIALOG_INFO_CONFIRMED: return 2;
+	case DIALOG_INFO_TERMINATED: return 1;
+	default: return 0;
+	}
+}
+
+static int on_dialog_info(int id, const struct dialog_data *ddata, unsigned int ddata_cnt) {
+	tsip_core *core = g_active_core.load(std::memory_order_acquire);
+	if (!core || id < 0 || static_cast<size_t>(id) >= core->blf_contacts.size())
+		return 0;
+
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_BLF_STATE;
+	ev.data.blf.contact_id = id;
+	copy_str(ev.data.blf.extension, sizeof(ev.data.blf.extension), core->blf_contacts[id].extension.c_str());
+	ev.data.blf.state = TSIP_BLF_UNKNOWN;
+	ev.data.blf.direction = TSIP_BLF_DIR_UNKNOWN;
+
+	if (ddata && ddata_cnt > 0) {
+		const struct dialog_data *best = &ddata[0];
+		for (unsigned int i = 1; i < ddata_cnt; ++i) {
+			if (blf_priority(ddata[i].status) > blf_priority(best->status)) {
+				best = &ddata[i];
+			}
+		}
+
+		switch (best->status) {
+		case DIALOG_INFO_TERMINATED:
+			ev.data.blf.state = TSIP_BLF_TERMINATED;
+			break;
+		case DIALOG_INFO_EARLY:
+			ev.data.blf.state = TSIP_BLF_EARLY;
+			break;
+		case DIALOG_INFO_CONFIRMED:
+			ev.data.blf.state = TSIP_BLF_CONFIRMED;
+			break;
+		case DIALOG_INFO_UNKNOWN:
+		default:
+			ev.data.blf.state = TSIP_BLF_UNKNOWN;
+			break;
+		}
+		if (best->direction == DIALOG_INFO_DIR_INITIATOR)
+			ev.data.blf.direction = TSIP_BLF_DIR_INITIATOR;
+		else if (best->direction == DIALOG_INFO_DIR_RECIPIENT)
+			ev.data.blf.direction = TSIP_BLF_DIR_RECIPIENT;
+		copy_str(ev.data.blf.remote_identity, sizeof(ev.data.blf.remote_identity), best->identity);
+		copy_str(ev.data.blf.remote_display, sizeof(ev.data.blf.remote_display), best->identity_display);
+	}
+
+	{
+		std::string coreLog = "[BLF] Core emit id=" + std::to_string(id) +
+		                      " ext=" + ev.data.blf.extension +
+		                      " cnt=" + std::to_string(ddata_cnt) +
+		                      " state=" + std::to_string(static_cast<int>(ev.data.blf.state)) +
+		                      " dir=" + std::to_string(static_cast<int>(ev.data.blf.direction));
+		emit_log(core, DBG_INFO, coreLog.c_str());
+	}
+	emit_event(core, ev);
+	return 0;
+}
+
+static int on_presence(int id, enum presence_status status, const char *note) {
+	tsip_core *core = g_active_core.load(std::memory_order_acquire);
+	if (!core || id < 0 || static_cast<size_t>(id) >= core->blf_contacts.size())
+		return 0;
+
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_BLF_STATE;
+	ev.data.blf.contact_id = id;
+	copy_str(ev.data.blf.extension, sizeof(ev.data.blf.extension), core->blf_contacts[id].extension.c_str());
+	ev.data.blf.direction = TSIP_BLF_DIR_UNKNOWN;
+
+	switch (status) {
+	case PRESENCE_OPEN:
+		ev.data.blf.state = TSIP_BLF_TERMINATED;
+		break;
+	case PRESENCE_BUSY:
+		ev.data.blf.state = TSIP_BLF_CONFIRMED;
+		break;
+	case PRESENCE_CLOSED:
+		ev.data.blf.state = TSIP_BLF_OFFLINE;
+		break;
+	case PRESENCE_UNKNOWN:
+	default:
+		ev.data.blf.state = TSIP_BLF_UNKNOWN;
+		break;
+	}
+
+	if (note && note[0]) {
+		copy_str(ev.data.blf.remote_display, sizeof(ev.data.blf.remote_display), note);
+	}
+
+	emit_event(core, ev);
+	return 0;
+}
+
+static void on_ua_event(struct ua *ua, enum ua_event ev_type,
+                        struct call *call, const char *prm, void *arg) {
+	tsip_core *core = static_cast<tsip_core *>(arg);
+	if (!core)
+		return;
+
+	const int account_id = account_index_for_ua(core, ua);
+
+	switch (ev_type) {
+	case UA_EVENT_REGISTERING:
+	case UA_EVENT_REGISTER_OK:
+	case UA_EVENT_REGISTER_FAIL:
+	case UA_EVENT_UNREGISTERING:
+	case UA_EVENT_UNREGISTER_OK:
+	case UA_EVENT_UNREGISTER_FAIL: {
+		tsip_event_t ev{};
+		ev.type = TSIP_EVENT_REG_STATE;
+		ev.data.reg.account_id = account_id;
+		if (ev_type == UA_EVENT_REGISTERING)
+			ev.data.reg.state = TSIP_REG_REGISTERING;
+		else if (ev_type == UA_EVENT_REGISTER_OK)
+			ev.data.reg.state = TSIP_REG_REGISTER_OK;
+		else if (ev_type == UA_EVENT_REGISTER_FAIL)
+			ev.data.reg.state = TSIP_REG_REGISTER_FAIL;
+		else if (ev_type == UA_EVENT_UNREGISTERING)
+			ev.data.reg.state = TSIP_REG_UNREGISTERING;
+		else if (ev_type == UA_EVENT_UNREGISTER_OK)
+			ev.data.reg.state = TSIP_REG_UNREGISTER_OK;
+		else
+			ev.data.reg.state = TSIP_REG_UNREGISTER_FAIL;
+		if (prm && prm[0] >= '0' && prm[0] <= '9') {
+			ev.data.reg.sip_code = std::atoi(prm);
+		}
+		copy_str(ev.data.reg.reason, sizeof(ev.data.reg.reason), prm);
+		emit_event(core, ev);
+
+		if (account_id >= 0 && static_cast<size_t>(account_id) < core->had_reg_failure.size()) {
+			if (ev_type == UA_EVENT_REGISTER_FAIL) {
+				core->had_reg_failure[account_id] = true;
+			} else if (ev_type == UA_EVENT_REGISTER_OK && core->had_reg_failure[account_id]) {
+				core->had_reg_failure[account_id] = false;
+				emit_log(core, DBG_INFO, "[BLF] Resubscribing contacts (registration recovered)");
+				dialog_info_subscriber_resubscribe();
+			}
+		}
+		break;
+	}
+
+	case UA_EVENT_AUDIO_ERROR: {
+		uint32_t call_uid = call ? call_get_uid(call) : 0;
+		if (call_uid == 0)
+			call_uid = uid_for_call(core, call);
+		int err_code = 0;
+		const char *msg = prm ? prm : "Audio error";
+		if (prm) {
+			const char *comma = std::strchr(prm, ',');
+			err_code = std::atoi(prm);
+			if (comma && comma[1])
+				msg = comma + 1;
+		}
+		int is_cap = (err_code == E_AUDIO_SOURCE_DEV_OPEN_ERROR ||
+		              std::strstr(msg, "capture") != nullptr ||
+		              std::strstr(msg, "source") != nullptr) ? 1 : 0;
+		emit_audio_error(core, call_uid, err_code, is_cap, msg);
+		break;
+	}
+
+	case UA_EVENT_CALL_TRANSFER_FAILED: {
+		uint32_t call_uid = call ? call_get_uid(call) : 0;
+		if (call_uid == 0)
+			call_uid = uid_for_call(core, call);
+		int sip_code = (prm && prm[0] >= '0' && prm[0] <= '9') ? std::atoi(prm) : 0;
+		emit_transfer_state(core, call_uid, TSIP_TRANSFER_FAILED, sip_code, prm ? prm : "Transfer failed");
+		break;
+	}
+
+	case UA_EVENT_CALL_INCOMING:
+	case UA_EVENT_CALL_OUTGOING:
+	case UA_EVENT_CALL_TRYING:
+	case UA_EVENT_CALL_RINGING:
+	case UA_EVENT_CALL_PROGRESS:
+	case UA_EVENT_CALL_ESTABLISHED:
+	case UA_EVENT_CALL_CLOSED:
+	case UA_EVENT_CALL_TRANSFER:
+	case UA_EVENT_CALL_TRANSFER_OOD: {
+		uint32_t call_uid = call ? call_get_uid(call) : 0;
+		if (call_uid == 0) {
+			call_uid = uid_for_call(core, call);
+		}
+		if (call_uid == 0 && (ev_type == UA_EVENT_CALL_INCOMING || ev_type == UA_EVENT_CALL_OUTGOING) && call != nullptr) {
+			call_uid = core->next_call_uid.fetch_add(1);
+			call_set_uid(call, call_uid);
+		}
+		if (call_uid == 0)
+			break;
+		if (call != nullptr && ev_type != UA_EVENT_CALL_CLOSED) {
+			std::lock_guard<std::mutex> lock(core->calls_mutex);
+			core->calls[call_uid] = call;
+		}
+
+		if (ev_type == UA_EVENT_CALL_CLOSED && prm && std::strstr(prm, "Call transfered") != nullptr) {
+			emit_transfer_state(core, call_uid, TSIP_TRANSFER_SUCCEEDED, 200, prm);
+		}
+
+		tsip_event_t ev{};
+		ev.type = TSIP_EVENT_CALL_STATE;
+		ev.data.call.call_uid = call_uid;
+		ev.data.call.account_id = account_id;
+		ev.data.call.sip_code = call ? call_scode(call) : 0;
+		copy_str(ev.data.call.peer, sizeof(ev.data.call.peer), call ? call_peeruri(call) : "");
+		copy_str(ev.data.call.peer_display, sizeof(ev.data.call.peer_display), call ? call_peername(call) : "");
+		copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), prm);
+
+		switch (ev_type) {
+		case UA_EVENT_CALL_INCOMING:
+			ev.data.call.state = TSIP_CALL_INCOMING;
+			break;
+		case UA_EVENT_CALL_OUTGOING:
+			ev.data.call.state = TSIP_CALL_OUTGOING;
+			break;
+		case UA_EVENT_CALL_TRYING:
+			ev.data.call.state = TSIP_CALL_TRYING;
+			break;
+		case UA_EVENT_CALL_RINGING:
+			ev.data.call.state = TSIP_CALL_RINGING;
+			break;
+		case UA_EVENT_CALL_PROGRESS:
+			ev.data.call.state = TSIP_CALL_PROGRESS;
+			break;
+		case UA_EVENT_CALL_ESTABLISHED:
+			ev.data.call.state = TSIP_CALL_ESTABLISHED;
+			break;
+		case UA_EVENT_CALL_TRANSFER:
+			ev.data.call.state = TSIP_CALL_TRANSFER;
+			break;
+		case UA_EVENT_CALL_TRANSFER_OOD:
+			ev.data.call.state = TSIP_CALL_TRANSFER_OOD;
+			break;
+		case UA_EVENT_CALL_CLOSED:
+		default:
+			ev.data.call.state = TSIP_CALL_CLOSED;
+			if (core->dtmf_call_uid == call_uid) {
+				tmr_cancel(&core->dtmf_tmr);
+				core->dtmf_call_uid = 0;
+			}
+			{
+				std::lock_guard<std::mutex> lock(core->calls_mutex);
+				core->calls.erase(call_uid);
+			}
+			{
+				std::string rmLog = "[CALL] Call removed uid=" + std::to_string(call_uid) +
+				                    " (remote/protocol close, reason=" + (prm ? prm : "") + ")";
+				emit_log(core, DBG_INFO, rmLog.c_str());
+			}
+			break;
+		}
+		emit_event(core, ev);
+		break;
+	}
+
+	default:
+		break;
+	}
+}
+
+static void on_mqueue_cmd(int id, void *data, void *arg) {
+	(void)id;
+	(void)data;
+	tsip_core *core = static_cast<tsip_core *>(arg);
+	if (!core)
+		return;
+
+	for (;;) {
+		core_cmd cmd{};
+		{
+			std::lock_guard<std::mutex> lock(core->cmd_mutex);
+			if (core->cmd_queue.empty())
+				break;
+			cmd = std::move(core->cmd_queue.front());
+			core->cmd_queue.pop_front();
+		}
+		process_cmd(core, cmd);
+	}
+}
+
+static void on_re_signal(int sig) {
+	(void)sig;
+	ua_stop_all(true);
+}
+
+} // extern "C"
+
+static int build_aor(const owned_account &acc, std::string &out_aor) {
+	if (acc.server.empty() || acc.user.empty())
+		return EINVAL;
+	if (acc.transport == TSIP_TRANSPORT_TLS)
+		return ENOTSUP;
+
+	out_aor.clear();
+	if (!acc.display_name.empty()) {
+		out_aor += "\"";
+		out_aor += acc.display_name;
+		out_aor += "\" ";
+	}
+	out_aor += "<sip:";
+	out_aor += acc.user;
+	out_aor += "@";
+	out_aor += acc.server;
+	out_aor += ";transport=";
+	out_aor += transport_str(acc.transport);
+	out_aor += ">";
+
+	if (!acc.auth_user.empty() && acc.auth_user != acc.user) {
+		out_aor += ";auth_user=";
+		out_aor += acc.auth_user;
+	}
+	if (!acc.outbound_proxy.empty()) {
+		out_aor += ";outbound=\"";
+		if (acc.outbound_proxy.find("sip:") == std::string::npos) {
+			out_aor += "sip:";
+		}
+		out_aor += acc.outbound_proxy;
+		if (acc.outbound_proxy.find("transport=") == std::string::npos) {
+			out_aor += ";transport=";
+			out_aor += transport_str(acc.transport);
+		}
+		out_aor += "\"";
+	}
+	if (acc.reg_expires >= 0) {
+		out_aor += ";regint=";
+		out_aor += std::to_string(acc.reg_expires);
+	}
+	return 0;
+}
+
+static void worker_main(tsip_core *core) {
+	int err = libre_init();
+	if (err) {
+		emit_app_state(core, TSIP_APP_INIT_FAILED, err);
+		core->running = false;
+		return;
+	}
+
+	print_handler_set(on_re_print);
+	dbg_init(DBG_INFO, DBG_NONE);
+	dbg_handler_set(on_re_dbg, nullptr);
+
+	struct config *cfg = conf_config();
+	cfg->sip.local[0] = '\0';
+	cfg->audio.src_dev[0] = '\0';
+	cfg->audio.play_dev[0] = '\0';
+
+	std::string effective_bind = core->bind_addr;
+	if (effective_bind.empty() && !core->accounts.empty() && !core->accounts[0].server.empty()) {
+		std::string auto_ip = resolve_default_route_ip(core->accounts[0].server);
+		if (!auto_ip.empty()) {
+			effective_bind = auto_ip + ":0";
+		}
+	}
+	if (!effective_bind.empty()) {
+		copy_str(cfg->sip.local, sizeof(cfg->sip.local), effective_bind.c_str());
+	}
+#ifdef _WIN32
+	const char *default_play = "wasapi";
+	const char *default_src = "wasapi";
+#else
+	const char *default_play = "nullaudio";
+	const char *default_src = "nullaudio";
+#endif
+	const char *src_mod = core->audio_src_mod.empty() ? default_src : core->audio_src_mod.c_str();
+	const char *play_mod = core->audio_play_mod.empty() ? default_play : core->audio_play_mod.c_str();
+	copy_str(cfg->audio.src_mod, sizeof(cfg->audio.src_mod), src_mod);
+	copy_str(cfg->audio.play_mod, sizeof(cfg->audio.play_mod), play_mod);
+	copy_str(cfg->audio.src_dev, sizeof(cfg->audio.src_dev), core->audio_src_dev.c_str());
+	copy_str(cfg->audio.play_dev, sizeof(cfg->audio.play_dev), core->audio_play_dev.c_str());
+
+	tmr_init(&core->dtmf_tmr);
+
+	err = ua_init(core->user_agent.c_str(), true, true, false, false, false);
+	if (err) {
+		print_handler_set(nullptr);
+		dbg_handler_set(nullptr, nullptr);
+		emit_app_state(core, TSIP_APP_INIT_FAILED, err);
+		libre_close();
+		core->running = false;
+		return;
+	}
+	ua_log_messages(core->log_sip.load(std::memory_order_acquire), false);
+
+	uag_event_register(on_ua_event, core);
+
+	{
+		std::lock_guard<std::mutex> lock(core->cmd_mutex);
+		err = mqueue_alloc(&core->mq, on_mqueue_cmd, core);
+	}
+	if (err) {
+		print_handler_set(nullptr);
+		dbg_handler_set(nullptr, nullptr);
+		emit_app_state(core, TSIP_APP_INIT_FAILED, err);
+		ua_close();
+		libre_close();
+		core->running = false;
+		return;
+	}
+
+	for (const struct mod_export **mp = mod_table; *mp != nullptr; ++mp) {
+		struct pl modname;
+		pl_set_str(&modname, (*mp)->name);
+		if (std::strcmp((*mp)->name, "dialog-info") != 0 &&
+		    std::strcmp((*mp)->name, "presence") != 0) {
+			load_module2(nullptr, &modname);
+		}
+	}
+
+	core->uas.assign(core->accounts.size(), nullptr);
+	core->had_reg_failure.assign(core->accounts.size(), false);
+	for (size_t i = 0; i < core->accounts.size(); ++i) {
+		std::string aor;
+		int aor_err = build_aor(core->accounts[i], aor);
+		if (aor_err == ENOTSUP) {
+			emit_log(core, DBG_ERR, "TLS transport is not enabled in Milestone 3A (OpenSSL 3.x upgrade pending)");
+			continue;
+		}
+		if (aor_err != 0)
+			continue;
+		struct ua *ua = nullptr;
+		core->current_alloc_account_id = static_cast<int>(i);
+		err = ua_alloc(&ua, aor.c_str(), core->accounts[i].password.c_str(), nullptr);
+		core->current_alloc_account_id = -1;
+		if (err == 0 && ua) {
+			core->uas[i] = ua;
+		} else {
+			emit_log(core, DBG_ERR, "ua_alloc failed");
+		}
+	}
+
+	list_flush(contact_list());
+	std::string blfSubList;
+	size_t blfSubCount = 0;
+	for (size_t i = 0; i < core->blf_contacts.size(); ++i) {
+		const owned_blf &b = core->blf_contacts[i];
+		if (b.account_id < 0 || static_cast<size_t>(b.account_id) >= core->uas.size())
+			continue;
+		struct ua *ua = core->uas[b.account_id];
+		if (!ua || b.extension.empty())
+			continue;
+
+		const owned_account &acc = core->accounts[b.account_id];
+		std::string addr;
+		if (b.extension.find("sip:") != std::string::npos) {
+			addr = "<" + b.extension + ">";
+		} else {
+			addr = "<sip:" + b.extension + "@" + acc.server +
+			       ";transport=" + transport_str(acc.transport) + ">";
+		}
+		int exp = (b.expires > 0) ? b.expires : 3600;
+		addr += ";dlginfo=p2p;dlginfo_expires=" + std::to_string(exp);
+
+		struct pl pl_addr;
+		pl_set_str(&pl_addr, addr.c_str());
+		struct contact *c = nullptr;
+		if (contact_add(&c, &pl_addr, static_cast<int>(i), on_dialog_info, on_presence) == 0 && c) {
+			contact_set_ua(c, ua);
+			if (!blfSubList.empty())
+				blfSubList += ",";
+			blfSubList += b.extension;
+			++blfSubCount;
+		}
+	}
+	if (blfSubCount > 0) {
+		std::string blfLog = "[BLF] Subscribing " + std::to_string(blfSubCount) + " contact(s): " + blfSubList;
+		emit_log(core, DBG_INFO, blfLog.c_str());
+	}
+
+	struct pl modname;
+	pl_set_str(&modname, "dialog-info");
+	load_module2(nullptr, &modname);
+
+	emit_app_state(core, TSIP_APP_STARTED, 0);
+
+	if (!core->stop_requested.load()) {
+		re_main(on_re_signal, nullptr);
+	}
+
+	tmr_cancel(&core->dtmf_tmr);
+	core->dtmf_call_uid = 0;
+	dialog_info_subscriber_close();
+	presence_subscriber_close();
+	{
+		std::lock_guard<std::mutex> lock(core->cmd_mutex);
+		core->mq = static_cast<struct mqueue *>(mem_deref(core->mq));
+		core->cmd_queue.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(core->calls_mutex);
+		core->calls.clear();
+	}
+	core->uas.clear();
+	core->had_reg_failure.clear();
+	list_flush(contact_list());
+	ua_close();
+	mod_close();
+	libre_close();
+	print_handler_set(nullptr);
+	dbg_handler_set(nullptr, nullptr);
+
+	{
+		std::lock_guard<std::mutex> lock(core->state_mutex);
+		core->running = false;
+	}
+	core->state_cv.notify_all();
+	emit_app_state(core, TSIP_APP_STOPPED, 0);
+}
+
+static int enqueue_cmd(tsip_core *core, core_cmd cmd) {
+	if (!core)
+		return EINVAL;
+	std::lock_guard<std::mutex> lock(core->cmd_mutex);
+	if (!core->mq)
+		return ENOTCONN;
+	core->cmd_queue.push_back(std::move(cmd));
+	int err = mqueue_push(core->mq, static_cast<int>(cmd.id), nullptr);
+	if (err) {
+		core->cmd_queue.pop_back();
+	}
+	return err;
+}
+
+extern "C" {
+
+tsip_core_t *tsip_core_create(const tsip_core_config_t *cfg) {
+	if (!cfg || cfg->api_version != TSIP_CORE_API_VERSION)
+		return nullptr;
+	if (cfg->account_count > 0 && !cfg->accounts)
+		return nullptr;
+	if (cfg->blf_count > 0 && !cfg->blf_contacts)
+		return nullptr;
+
+	auto *core = new tsip_core();
+	core->user_agent = (cfg->user_agent && cfg->user_agent[0]) ? cfg->user_agent : "tSIP-Core/0.1";
+	if (cfg->bind_addr && cfg->bind_addr[0])
+		core->bind_addr = cfg->bind_addr;
+	if (cfg->audio_src_mod && cfg->audio_src_mod[0])
+		core->audio_src_mod = cfg->audio_src_mod;
+	if (cfg->audio_play_mod && cfg->audio_play_mod[0])
+		core->audio_play_mod = cfg->audio_play_mod;
+	if (cfg->audio_src_dev && cfg->audio_src_dev[0])
+		core->audio_src_dev = cfg->audio_src_dev;
+	if (cfg->audio_play_dev && cfg->audio_play_dev[0])
+		core->audio_play_dev = cfg->audio_play_dev;
+	core->log_sip.store(cfg->log_sip != 0, std::memory_order_release);
+	core->on_event = cfg->on_event;
+	core->user_data = cfg->user_data;
+
+	if (cfg->accounts && cfg->account_count > 0) {
+		core->accounts.reserve(cfg->account_count);
+		for (uint32_t i = 0; i < cfg->account_count; ++i) {
+			const tsip_account_config_t &src = cfg->accounts[i];
+			owned_account dst{};
+			dst.server = src.server ? src.server : "";
+			dst.outbound_proxy = src.outbound_proxy ? src.outbound_proxy : "";
+			dst.user = src.user ? src.user : "";
+			dst.auth_user = src.auth_user ? src.auth_user : "";
+			dst.password = src.password ? src.password : "";
+			dst.display_name = src.display_name ? src.display_name : "";
+			dst.transport = src.transport;
+			dst.reg_expires = src.reg_expires;
+			core->accounts.push_back(std::move(dst));
+		}
+	}
+
+	if (cfg->blf_contacts && cfg->blf_count > 0) {
+		core->blf_contacts.reserve(cfg->blf_count);
+		for (uint32_t i = 0; i < cfg->blf_count; ++i) {
+			const tsip_blf_config_t &src = cfg->blf_contacts[i];
+			owned_blf dst{};
+			dst.account_id = src.account_id;
+			dst.extension = src.extension ? src.extension : "";
+			dst.expires = src.expires;
+			core->blf_contacts.push_back(std::move(dst));
+		}
+	}
+
+	return core;
+}
+
+void tsip_core_destroy(tsip_core_t *core) {
+	if (!core)
+		return;
+	tsip_core_stop(core);
+	{
+		std::lock_guard<std::mutex> lock(g_core_mutex);
+		tsip_core *expected = core;
+		g_active_core.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+	}
+	delete core;
+}
+
+int tsip_core_start(tsip_core_t *core) {
+	if (!core)
+		return EINVAL;
+	{
+		std::lock_guard<std::mutex> lock(g_core_mutex);
+		tsip_core *cur = g_active_core.load(std::memory_order_acquire);
+		if (cur != nullptr && cur != core)
+			return EBUSY;
+		if (core->running.load())
+			return EALREADY;
+		g_active_core.store(core, std::memory_order_release);
+	}
+	core->stop_requested = false;
+	core->running = true;
+	core->worker = std::thread(worker_main, core);
+	return 0;
+}
+
+void tsip_core_stop(tsip_core_t *core) {
+	if (!core)
+		return;
+	core->stop_requested = true;
+	if (core->running.load()) {
+		core_cmd cmd{};
+		cmd.id = CMD_STOP;
+		enqueue_cmd(core, std::move(cmd));
+
+		std::unique_lock<std::mutex> lock(core->state_mutex);
+		if (!core->state_cv.wait_for(lock, std::chrono::milliseconds(1500), [&] {
+			    return !core->running.load();
+		    })) {
+			lock.unlock();
+			core_cmd force_cmd{};
+			force_cmd.id = CMD_FORCE_STOP;
+			enqueue_cmd(core, std::move(force_cmd));
+		}
+	}
+	if (core->worker.joinable()) {
+		core->worker.join();
+	}
+}
+
+int tsip_core_register(tsip_core_t *core, int account_id) {
+	if (!core || account_id < 0 || static_cast<size_t>(account_id) >= core->accounts.size())
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_REGISTER;
+	cmd.account_id = account_id;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_unregister(tsip_core_t *core, int account_id) {
+	if (!core || account_id < 0 || static_cast<size_t>(account_id) >= core->accounts.size())
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_UNREGISTER;
+	cmd.account_id = account_id;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_reset_transport(tsip_core_t *core) {
+	if (!core)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_RESET_TRANSPORT;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_dial(tsip_core_t *core, int account_id, const char *target, uint32_t *out_call_uid) {
+	if (!core || account_id < 0 || static_cast<size_t>(account_id) >= core->accounts.size() ||
+	    !target || !target[0])
+		return EINVAL;
+	uint32_t uid = core->next_call_uid.fetch_add(1);
+	if (out_call_uid)
+		*out_call_uid = uid;
+	core_cmd cmd{};
+	cmd.id = CMD_DIAL;
+	cmd.account_id = account_id;
+	cmd.call_uid = uid;
+	cmd.str_arg = target;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_answer(tsip_core_t *core, uint32_t call_uid) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_ANSWER;
+	cmd.call_uid = call_uid;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_hangup(tsip_core_t *core, uint32_t call_uid, int sip_code, const char *reason) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_HANGUP;
+	cmd.call_uid = call_uid;
+	cmd.int_arg = sip_code;
+	cmd.str_arg = reason ? reason : "";
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_hold(tsip_core_t *core, uint32_t call_uid, int hold) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_HOLD;
+	cmd.call_uid = call_uid;
+	cmd.int_arg = hold ? 1 : 0;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_mute(tsip_core_t *core, uint32_t call_uid, int muted) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_MUTE;
+	cmd.call_uid = call_uid;
+	cmd.int_arg = muted ? 1 : 0;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_transfer_blind(tsip_core_t *core, uint32_t call_uid, const char *target) {
+	if (!core || call_uid == 0 || !target || !target[0])
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_TRANSFER_BLIND;
+	cmd.call_uid = call_uid;
+	cmd.str_arg = target;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_transfer_attended(tsip_core_t *core, uint32_t call_uid, uint32_t replace_call_uid) {
+	if (!core || call_uid == 0 || replace_call_uid == 0 || call_uid == replace_call_uid)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_TRANSFER_ATTENDED;
+	cmd.call_uid = call_uid;
+	cmd.replace_call_uid = replace_call_uid;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_send_dtmf(tsip_core_t *core, uint32_t call_uid, char digit) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	if (digit >= 'a' && digit <= 'd')
+		digit = static_cast<char>(digit - 'a' + 'A');
+	const bool valid = (digit >= '0' && digit <= '9') || digit == '*' || digit == '#' ||
+	                   (digit >= 'A' && digit <= 'D');
+	if (!valid)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_SEND_DTMF;
+	cmd.call_uid = call_uid;
+	cmd.int_arg = static_cast<int>(digit);
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_set_audio_devices(tsip_core_t *core,
+                                const char *src_mod, const char *src_dev,
+                                const char *play_mod, const char *play_dev) {
+	if (!core)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_SET_AUDIO_DEVICES;
+	cmd.str_arg = src_mod ? src_mod : "";
+	cmd.str_arg2 = src_dev ? src_dev : "";
+	cmd.str_arg3 = play_mod ? play_mod : "";
+	cmd.str_arg4 = play_dev ? play_dev : "";
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_set_sip_trace(tsip_core_t *core, int enabled) {
+	if (!core)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_SET_SIP_TRACE;
+	cmd.int_arg = enabled ? 1 : 0;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_request_call_diagnostics(tsip_core_t *core, uint32_t call_uid) {
+	if (!core || call_uid == 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_GET_CALL_DIAGNOSTICS;
+	cmd.call_uid = call_uid;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+} // extern "C"

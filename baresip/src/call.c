@@ -1976,6 +1976,7 @@ static void sipsub_notify_handler(struct sip *sip, const struct sip_msg *msg, bo
 
 	if (sc >= 300) {
 		DEBUG_WARNING("call transfer failed: %u %r\n", sc, &reason);
+		call_event_handler(call, CALL_EVENT_TRANSFER_FAILED, "%u %r", sc, &reason);
 	}
 	else if (sc >= 200) {
 		call_event_handler(call, CALL_EVENT_CLOSED, "Call transfered");
@@ -1995,10 +1996,13 @@ static void sipsub_close_handler(int err, const struct sip_msg *msg,
 
 	if (err) {
 		(void)re_printf("subscription closed: %m\n", err);
+		call_event_handler(call, CALL_EVENT_TRANSFER_FAILED, "%m", err);
 	}
 	else if (msg && msg->scode >= 300) {
 		(void)re_printf("call transfer failed: %u %r\n",
 				msg->scode, &msg->reason);
+		call_event_handler(call, CALL_EVENT_TRANSFER_FAILED, "%u %r",
+				   msg->scode, &msg->reason);
 	}
 }
 

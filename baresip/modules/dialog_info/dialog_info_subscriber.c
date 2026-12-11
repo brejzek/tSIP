@@ -1,4 +1,4 @@
-﻿/** \file
+/** \file
 */
 #include <re.h>
 #include <baresip.h>
@@ -14,6 +14,8 @@ struct dialog_info {
 	struct le le;
 	struct sipsub *sub;
 	struct tmr tmr;
+	struct tmr init_tmr;
+	bool got_notify;
 	enum dialog_info_status status;
 	unsigned failc;
 	struct contact *contact;
@@ -24,6 +26,7 @@ static struct list dialog_infol;
 
 
 static void tmr_handler(void *arg);
+static void init_fallback_handler(void *arg);
 
 
 static uint32_t wait_term(const struct sipevent_substate *substate)
@@ -214,6 +217,33 @@ static int dialog_info_sxmlc_callback(XMLEvent evt, const XMLNode* node, SXML_CH
 	return true;	// continue parsing
 }
 
+static void blf_log_notify(const struct dialog_info *d, const struct sip_msg *msg, const struct sip_hdr *hdr)
+{
+	char xml[384];
+	size_t n = mbuf_get_left(msg->mb), i;
+
+	if (n > sizeof(xml) - 1)
+		n = sizeof(xml) - 1;
+	if (n)
+		memcpy(xml, mbuf_buf(msg->mb), n);
+	for (i = 0; i < n; i++) {
+		if (xml[i] == '\r' || xml[i] == '\n' || xml[i] == '\t')
+			xml[i] = ' ';
+	}
+	xml[n] = '\0';
+
+	if (hdr)
+		re_printf("[BLF] NOTIFY <%r> ctype='%r' len=%u\n",
+			  &contact_addr(d->contact)->auri, &hdr->val,
+			  (unsigned)mbuf_get_left(msg->mb));
+	else
+		re_printf("[BLF] NOTIFY <%r> ctype='(none)' len=%u\n",
+			  &contact_addr(d->contact)->auri,
+			  (unsigned)mbuf_get_left(msg->mb));
+	if (n)
+		re_printf("[BLF] XML: %s\n", xml);
+}
+
 static void notify_handler(struct sip *sip, const struct sip_msg *msg, bool termconf, void *arg)
 {
 	enum dialog_info_status status = DIALOG_INFO_UNKNOWN;
@@ -224,8 +254,11 @@ static void notify_handler(struct sip *sip, const struct sip_msg *msg, bool term
 
 
 	dlg_info->failc = 0;
+	dlg_info->got_notify = true;
+	tmr_cancel(&dlg_info->init_tmr);
 
 	hdr = sip_msg_hdr(msg, SIP_HDR_CONTENT_TYPE);
+	blf_log_notify(dlg_info, msg, hdr);
 	if (!hdr || 0 != pl_strcasecmp(&hdr->val, "application/dialog-info+xml")) {
 		if (hdr) {
 			DEBUG_WARNING("dialog-info: unsupported content-type: '%r'\n", &hdr->val);
@@ -298,6 +331,10 @@ static void notify_handler(struct sip *sip, const struct sip_msg *msg, bool term
 
 #if 1
 	XMLDoc_parse_buffer_SAX_len((const char *)mbuf_buf(msg->mb), mbuf_get_left(msg->mb), "root", &sax, &ctx);
+	if (ctx.error) {
+		DEBUG_WARNING("dialog-info: malformed XML NOTIFY payload\n");
+		ctx.dialog_data_cnt = 0;
+	}
 #else
 	// test
 	{
@@ -329,6 +366,9 @@ static void notify_handler(struct sip *sip, const struct sip_msg *msg, bool term
 #endif
 	(void)sip_treply(NULL, sip, msg, 200, "OK");
 
+	re_printf("[BLF] Parsed <%r> cnt=%d err=%d st0=%d\n",
+		  &contact_addr(dlg_info->contact)->auri, ctx.dialog_data_cnt,
+		  (int)ctx.error, ctx.dialog_data_cnt > 0 ? (int)ctx.ddata[0].status : -1);
 	contact_set_dialog_info(dlg_info->contact, ctx.ddata, ctx.dialog_data_cnt);
 }
 
@@ -339,6 +379,8 @@ static void close_handler(int err, const struct sip_msg *msg,
 	struct dialog_info *dlg_info = arg;
 	uint32_t wait;
 
+	tmr_cancel(&dlg_info->init_tmr);
+	dlg_info->got_notify = false;
 	dlg_info->sub = mem_deref(dlg_info->sub);
 
 	DEBUG_INFO("dialog-info: subscriber closed <%r>: ",
@@ -357,6 +399,9 @@ static void close_handler(int err, const struct sip_msg *msg,
 		wait = wait_fail(++dlg_info->failc);
 	}
 
+	re_printf("[BLF] SUBSCRIBE closed <%r> scode=%u err=%d retry=%us failc=%u\n",
+		  &contact_addr(dlg_info->contact)->auri,
+		  msg ? (unsigned)msg->scode : 0u, err, wait, dlg_info->failc);
 	DEBUG_INFO("; will retry in %u secs (failc=%u)\n", wait, dlg_info->failc);
 
 	tmr_start(&dlg_info->tmr, wait * 1000, tmr_handler, dlg_info);
@@ -371,8 +416,32 @@ static void destructor(void *arg)
 
 	list_unlink(&dlg_info->le);
 	tmr_cancel(&dlg_info->tmr);
+	tmr_cancel(&dlg_info->init_tmr);
 	mem_deref(dlg_info->contact);
 	mem_deref(dlg_info->sub);
+}
+
+
+static void init_fallback_handler(void *arg)
+{
+	struct dialog_info *dlg_info = arg;
+	struct dialog_data ddata;
+
+	if (dlg_info->got_notify || !dlg_info->sub)
+		return;
+
+	if (sipsub_is_subscribed(dlg_info->sub)) {
+		dlg_info->got_notify = true;
+		memset(&ddata, 0, sizeof(ddata));
+		ddata.direction = DIALOG_INFO_DIR_UNKNOWN;
+		ddata.status = DIALOG_INFO_TERMINATED;
+		re_printf("[BLF] No initial NOTIFY after SUBSCRIBE 200 OK <%r>; defaulting to TERMINATED (Available)\n",
+			  &contact_addr(dlg_info->contact)->auri);
+		contact_set_dialog_info(dlg_info->contact, &ddata, 1);
+	}
+	else {
+		tmr_start(&dlg_info->init_tmr, 1000, init_fallback_handler, dlg_info);
+	}
 }
 
 
@@ -401,6 +470,9 @@ static int subscribe(struct dialog_info *dlg_info)
 
 	routev[0] = ua_outbound(ua);
 
+	tmr_cancel(&dlg_info->init_tmr);
+	dlg_info->got_notify = false;
+
 	err = sipevent_subscribe(&dlg_info->sub, uag_sipevent_sock(), uri, NULL,
 				 ua_aor(ua), "dialog", "application/dialog-info+xml", NULL, dlg_info->expires,
 				 ua_cuser(ua), routev, routev[0] ? 1 : 0,
@@ -409,6 +481,9 @@ static int subscribe(struct dialog_info *dlg_info)
 				 "%H", ua_print_supported, ua);
 	if (err) {
 		DEBUG_WARNING("dialog-info: sipevent_subscribe failed: %m\n", err);
+	}
+	else {
+		tmr_start(&dlg_info->init_tmr, 1500, init_fallback_handler, dlg_info);
 	}
 
 	return err;
@@ -439,6 +514,7 @@ static int dialog_info_alloc(struct contact *contact, unsigned int expires)
 	dlg_info->expires = expires;
 
 	tmr_init(&dlg_info->tmr);
+	tmr_init(&dlg_info->init_tmr);
 	tmr_start(&dlg_info->tmr, 1000, tmr_handler, dlg_info);
 
 	list_append(&dialog_infol, &dlg_info->le, dlg_info);
@@ -491,6 +567,8 @@ void dialog_info_subscriber_resubscribe(void)
 		struct dialog_info *dlg_info = le->data;
 
 		tmr_cancel(&dlg_info->tmr);
+		tmr_cancel(&dlg_info->init_tmr);
+		dlg_info->got_notify = false;
 		dlg_info->sub = mem_deref(dlg_info->sub);
 		tmr_start(&dlg_info->tmr, 0, tmr_handler, dlg_info);
 	}

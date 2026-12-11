@@ -38,6 +38,7 @@ extern "C" {
 struct sa;
 struct sdp_media;
 struct sdp_session;
+struct stream;
 struct sip_msg;
 struct ua;
 struct vidframe;
@@ -1105,6 +1106,13 @@ int  audio_set_player(struct audio *au, const char *mod, const char *device);
 int  audio_debug(struct re_printf *pf, const struct audio *a);
 /* Get name of the codec used in RX direction */
 const char* audio_get_rx_aucodec_name(const struct audio *a);
+/* Get name of the codec used in TX direction */
+const char* audio_get_tx_aucodec_name(const struct audio *a);
+bool audio_has_active_source(const struct audio *a);
+bool audio_has_active_player(const struct audio *a);
+struct stream *audio_strm(const struct audio *a);
+struct sdp_media *stream_sdpmedia(const struct stream *s);
+const struct sa *stream_laddr(const struct stream *s);
 /* Level meter id of the audio stream, kept when filters are rebuilt (see softvol) */
 void audio_set_meter_id(struct audio *a, unsigned int id);
 unsigned int audio_get_meter_id(const struct audio *a);

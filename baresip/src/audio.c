@@ -984,6 +984,8 @@ static int start_player(struct aurx *rx, struct audio *a)
 				return err;
 		}
 
+		rx->auplay_prm = prm;
+
 		err = auplay_alloc(&rx->auplay,
 					rx->mod[0]?rx->mod:a->cfg.play_mod,
 				   &prm, rx->device,
@@ -993,7 +995,6 @@ static int start_player(struct aurx *rx, struct audio *a)
 				      a->cfg.play_mod, rx->device, err);
 			return err;
 		}
-		rx->auplay_prm = prm;
 	}
 
 	return 0;
@@ -1027,7 +1028,10 @@ static int start_source(struct autx *tx, struct audio *a)
 				return err;
 		}
 
-		err = ausrc_alloc(&tx->ausrc, NULL, a->cfg.src_mod,
+		tx->ausrc_prm = prm;
+
+		err = ausrc_alloc(&tx->ausrc, NULL,
+				  tx->mod[0] ? tx->mod : a->cfg.src_mod,
 				  &prm, tx->device,
 				  ausrc_read_handler, ausrc_error_handler, a);
 		if (err) {
@@ -1053,8 +1057,6 @@ static int start_source(struct autx *tx, struct audio *a)
 		default:
 			break;
 		}
-
-		tx->ausrc_prm = prm;
 	}
 
 	return 0;
@@ -1162,14 +1164,21 @@ int audio_start(struct audio *a)
 		}
 	}
 
-	err  = start_player(&a->rx, a);
-	if (err) {
-		DEBUG_WARNING("audio: start_player failed: %m\n", err);
-	} else {
-		err = start_source(&a->tx, a);
-		if (err) {
-			DEBUG_WARNING("audio: start_source failed: %m\n", err);
+	{
+		int play_err = start_player(&a->rx, a);
+		int src_err;
+		if (play_err) {
+			DEBUG_WARNING("audio: start_player failed: %m\n", play_err);
+			if (a->errh)
+				a->errh(play_err, "Audio playback device failed to initialize", a->arg);
 		}
+		src_err = start_source(&a->tx, a);
+		if (src_err) {
+			DEBUG_WARNING("audio: start_source failed: %m\n", src_err);
+			if (a->errh)
+				a->errh(src_err, "Audio capture device failed to initialize", a->arg);
+		}
+		err = play_err ? play_err : src_err;
 	}
 #if 0
 	if (a->tx.ausrc_extra) {
@@ -1349,7 +1358,10 @@ int audio_encoder_set(struct audio *a, const struct aucodec *ac,
 	stream_update_encoder(a->strm, pt_tx);
 
 	if (!tx->ausrc) {
-		err |= audio_start(a);
+		int aerr = audio_start(a);
+		if (aerr) {
+			DEBUG_WARNING("audio: audio_start warning during codec setup: %m\n", aerr);
+		}
 	}
 
 	return err;
@@ -1405,7 +1417,12 @@ int audio_decoder_set(struct audio *a, const struct aucodec *ac,
 			list_flush(&rx->filtl);
 		}
 
-		err |= audio_start(a);
+		{
+			int aerr = audio_start(a);
+			if (aerr) {
+				DEBUG_WARNING("audio: audio_start warning during codec setup: %m\n", aerr);
+			}
+		}
 	}
 
 	return err;
@@ -1692,6 +1709,23 @@ const char* audio_get_rx_aucodec_name(const struct audio *a)
 	if (a->rx.ac->name == NULL)
 		return "";
 	return a->rx.ac->name;
+}
+
+const char* audio_get_tx_aucodec_name(const struct audio *a)
+{
+	if (a == NULL || a->tx.ac == NULL || a->tx.ac->name == NULL)
+		return "";
+	return a->tx.ac->name;
+}
+
+bool audio_has_active_source(const struct audio *a)
+{
+	return a != NULL && a->tx.ausrc != NULL;
+}
+
+bool audio_has_active_player(const struct audio *a)
+{
+	return a != NULL && a->rx.auplay != NULL;
 }
 
 struct recorder_st* audio_get_recorder(const struct audio *a)

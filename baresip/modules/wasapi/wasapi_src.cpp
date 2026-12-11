@@ -26,6 +26,7 @@ enum {
 struct ausrc_st {
 	struct ausrc *as;      /* inheritance */
 	ausrc_read_h *rh;
+	ausrc_error_h *errh;
 	void *arg;
 	struct ausrc_prm prm;
 	char device[300];
@@ -246,39 +247,57 @@ static DWORD WINAPI src_thread(LPVOID arg)
 	last_data = now;
 	silence_clock = now;
 	last_retry = now;
+	{
+		bool err_reported = false;
 
-	while (st->run) {
-		Sleep(POLL_INTERVAL_MS);
-		now = wasapi_now_us();
+		while (st->run) {
+			Sleep(POLL_INTERVAL_MS);
+			now = wasapi_now_us();
 
-		if (s.client == NULL) {
-			if (now - last_retry >= REOPEN_INTERVAL_US) {
-				last_retry = now;
-				if (stream_open(st, &s) == 0)
-					DEBUG_NOTICE("device reopened\n");
+			if (s.client == NULL) {
+				if (now - last_retry >= REOPEN_INTERVAL_US) {
+					last_retry = now;
+					if (stream_open(st, &s) == 0) {
+						DEBUG_NOTICE("device reopened\n");
+						if (err_reported) {
+							err_reported = false;
+							if (st->errh) {
+								st->errh(0, "WASAPI capture device recovered", st->arg);
+							}
+						}
+					}
+				}
 			}
-		}
-		else if (stream_poll(st, &s) != 0) {
-			/* e.g. device unplugged: AUDCLNT_E_DEVICE_INVALIDATED */
-			DEBUG_WARNING("capture failed, closing device and retrying\n");
-			stream_close(&s);
-			last_retry = now;
-		}
+			else if (stream_poll(st, &s) != 0) {
+				/* e.g. device unplugged: AUDCLNT_E_DEVICE_INVALIDATED */
+				DEBUG_WARNING("capture failed, closing device and retrying\n");
+				stream_close(&s);
+				last_retry = now;
+				if (!err_reported) {
+					err_reported = true;
+					if (st->errh) {
+						st->errh(E_AUDIO_SOURCE_DEV_OPEN_ERROR,
+							 "WASAPI capture device disconnected or failed",
+							 st->arg);
+					}
+				}
+			}
 
-		if (s.got_data) {
-			s.got_data = false;
-			last_data = now;
-			silence_clock = now;
-		}
-		else if (now - last_data >= SILENCE_GAP_US) {
-			/* loopback delivers no packets at all while nothing
-			   is playing (and device may be gone): keep the
-			   audio clock running with silence */
-			while (now - silence_clock >= ptime_us) {
-				memset(silence, 0, frame_bytes);
-				if (st->rh)
-					st->rh(silence, frame_bytes, st->arg);
-				silence_clock += ptime_us;
+			if (s.got_data) {
+				s.got_data = false;
+				last_data = now;
+				silence_clock = now;
+			}
+			else if (now - last_data >= SILENCE_GAP_US) {
+				/* loopback delivers no packets at all while nothing
+				   is playing (and device may be gone): keep the
+				   audio clock running with silence */
+				while (now - silence_clock >= ptime_us) {
+					memset(silence, 0, frame_bytes);
+					if (st->rh)
+						st->rh(silence, frame_bytes, st->arg);
+					silence_clock += ptime_us;
+				}
 			}
 		}
 	}
@@ -322,7 +341,6 @@ int wasapi_src_alloc(struct ausrc_st **stp, struct ausrc *as,
 	int err = 0;
 
 	(void)ctx;
-	(void)errh;
 
 	if (!stp || !as || !prm || prm->ch == 0 || prm->ch > WASAPI_MAX_CH ||
 	    prm->srate == 0 || prm->frame_size < (uint32_t)prm->ch)
@@ -334,9 +352,10 @@ int wasapi_src_alloc(struct ausrc_st **stp, struct ausrc *as,
 	if (!st)
 		return ENOMEM;
 
-	st->as  = (struct ausrc *)mem_ref(as);
-	st->rh  = rh;
-	st->arg = arg;
+	st->as   = (struct ausrc *)mem_ref(as);
+	st->rh   = rh;
+	st->errh = errh;
+	st->arg  = arg;
 	st->prm = *prm;
 	str_ncpy(st->device, device ? device : "", sizeof(st->device));
 

@@ -145,6 +145,12 @@ void sipsub_reschedule(struct sipsub *sub, uint64_t wait)
 }
 
 
+bool sipsub_is_subscribed(const struct sipsub *sub)
+{
+	return sub ? (sub->subscribed && !sub->terminated && !sub->termconf) : false;
+}
+
+
 void sipsub_terminate(struct sipsub *sub, int err, const struct sip_msg *msg,
 		      const struct sipevent_substate *substate)
 {

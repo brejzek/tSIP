@@ -143,6 +143,12 @@ static HRESULT get_default(IMMDeviceEnumerator *enumerator, EDataFlow flow,
 	if (SUCCEEDED(hr) && *dev)
 		return hr;
 
+	if (role == eCommunications) {
+		hr = enumerator->GetDefaultAudioEndpoint(flow, eConsole, dev);
+		if (SUCCEEDED(hr) && *dev)
+			return hr;
+	}
+
 	/* no role-default assigned (seen on Windows 7 and with some
 	   devices on Windows 10) even though a device is present */
 	DEBUG_NOTICE("GetDefaultAudioEndpoint failed (0x%08x), using first active device\n", hr);
@@ -176,8 +182,38 @@ HRESULT wasapi_open_device(IMMDeviceEnumerator *enumerator, const char *name,
 		else
 			n += prefix_len;
 	}
-	else if (strcmp(n, WASAPI_DEV_DEFAULT) == 0) {
+	else if (strcmp(n, WASAPI_DEV_DEFAULT) == 0 || strcmp(n, "default") == 0) {
 		n = "";
+	}
+
+	if (strncmp(n, "id:", 3) == 0 && n[3]) {
+		const char *id_utf8 = n + 3;
+		int wlen = MultiByteToWideChar(CP_UTF8, 0, id_utf8, -1, NULL, 0);
+		if (wlen <= 0)
+			return E_INVALIDARG;
+		wchar_t *wid = (wchar_t *)calloc((size_t)wlen, sizeof(wchar_t));
+		if (!wid)
+			return E_OUTOFMEMORY;
+		MultiByteToWideChar(CP_UTF8, 0, id_utf8, -1, wid, wlen);
+		HRESULT hr = enumerator->GetDevice(wid, dev);
+		free(wid);
+		if (FAILED(hr) || !*dev) {
+			DEBUG_WARNING("device id [%s] not found: 0x%08x\n", id_utf8, hr);
+			if (*dev) {
+				(*dev)->Release();
+				*dev = NULL;
+			}
+			return FAILED(hr) ? hr : E_FAIL;
+		}
+		DWORD state = 0;
+		hr = (*dev)->GetState(&state);
+		if (FAILED(hr) || state != DEVICE_STATE_ACTIVE) {
+			DEBUG_WARNING("device id [%s] is not active (state=0x%08x)\n", id_utf8, (unsigned)state);
+			(*dev)->Release();
+			*dev = NULL;
+			return E_FAIL;
+		}
+		return S_OK;
 	}
 
 	if (n[0]) {

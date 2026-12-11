@@ -479,6 +479,12 @@ struct sdp_media *stream_sdpmedia(const struct stream *s)
 }
 
 
+const struct sa *stream_laddr(const struct stream *s)
+{
+	return (s && s->rtp) ? rtp_local(s->rtp) : NULL;
+}
+
+
 int stream_start(struct stream *s)
 {
 	if (!s)

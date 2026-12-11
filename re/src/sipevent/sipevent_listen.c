@@ -168,6 +168,14 @@ int sipevent_register_unsolicited_handler(const char *event, sipevent_unsolicite
 	return -1;
 }
 
+#define NOTIFY_REJ(code, txt) \
+	do { \
+		if (!evt || 0 == pl_strcasecmp(&evt->event, "dialog")) { \
+			re_printf("[BLF] sipevent NOTIFY rejected code=%d (%s) callid=%r\n", \
+				  (code), (txt), &msg->callid); \
+		} \
+	} while (0)
+
 static void notify_handler(struct sipevent_sock *sock,
 			   const struct sip_msg *msg)
 {
@@ -189,7 +197,7 @@ static void notify_handler(struct sipevent_sock *sock,
 	hdr = sip_msg_hdr(msg, SIP_HDR_EVENT);
 	if (hdr) {
 		if (sipevent_event_decode(&event, &hdr->val)) {
-			(void)sip_reply(sip, msg, 489, "Bad Event");
+			NOTIFY_REJ(489, "Bad Event"); (void)sip_reply(sip, msg, 489, "Bad Event");
 			return;
 		}
 		evt = &event;
@@ -200,16 +208,16 @@ static void notify_handler(struct sipevent_sock *sock,
 		// FreePBX: unsolicited NOTIFY (MWI in particular) does not contain Subscription-State
 		// (might be not sufficient for other servers)
 		if (!evt) {
-			(void)sip_reply(sip, msg, 489, "Bad Event");
+			NOTIFY_REJ(489, "Bad Event"); (void)sip_reply(sip, msg, 489, "Bad Event");
 			return;
 		}
 		if (unsolicited_notify_handler(sock, msg, &event) != 0) {
-			(void)sip_reply(sip, msg, 400, "No event handler for received unsolicited notify");
+			NOTIFY_REJ(400, "No unsolicited handler"); (void)sip_reply(sip, msg, 400, "No event handler for received unsolicited notify");
 		}
 		return;
 	}
 	if (sipevent_substate_decode(&state, &hdr->val)) {
-		(void)sip_reply(sip, msg, 400, "Bad Subscription-State Header");
+		NOTIFY_REJ(400, "Bad Subscription-State"); (void)sip_reply(sip, msg, 400, "Bad Subscription-State Header");
 		return;
 	}
 
@@ -220,6 +228,7 @@ static void notify_handler(struct sipevent_sock *sock,
 			if (evt && unsolicited_notify_handler(sock, msg, &event) == 0) {
             	return;
 			}
+			NOTIFY_REJ(481, "Subscription Does Not Exist");
 			(void)sip_reply(sip, msg, 481, "Subscription Does Not Exist");
 			return;
 		}
