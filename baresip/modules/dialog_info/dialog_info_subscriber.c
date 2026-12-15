@@ -425,19 +425,14 @@ static void destructor(void *arg)
 static void init_fallback_handler(void *arg)
 {
 	struct dialog_info *dlg_info = arg;
-	struct dialog_data ddata;
 
 	if (dlg_info->got_notify || !dlg_info->sub)
 		return;
 
 	if (sipsub_is_subscribed(dlg_info->sub)) {
-		dlg_info->got_notify = true;
-		memset(&ddata, 0, sizeof(ddata));
-		ddata.direction = DIALOG_INFO_DIR_UNKNOWN;
-		ddata.status = DIALOG_INFO_TERMINATED;
-		re_printf("[BLF] No initial NOTIFY after SUBSCRIBE 200 OK <%r>; defaulting to TERMINATED (Available)\n",
+		re_printf("[BLF] No initial NOTIFY after SUBSCRIBE 200 OK <%r>; keeping UNKNOWN until authoritative NOTIFY arrives\n",
 			  &contact_addr(dlg_info->contact)->auri);
-		contact_set_dialog_info(dlg_info->contact, &ddata, 1);
+		contact_set_dialog_info(dlg_info->contact, NULL, 0);
 	}
 	else {
 		tmr_start(&dlg_info->init_tmr, 1000, init_fallback_handler, dlg_info);

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "SipCoreController.h"
+#include "LogRedactor.h"
 
 #include <cerrno>
 #include <filesystem>
@@ -86,10 +87,12 @@ void SipCoreController::Shutdown() {
 }
 
 void SipCoreController::LogLoop() {
+	static constexpr std::uintmax_t kMaxLogBytes = 2u * 1024u * 1024u;
 	std::filesystem::path logPath = resolve_controller_log_path();
 	std::error_code ec;
 	std::filesystem::create_directories(logPath.parent_path(), ec);
 	std::ofstream ofs(logPath, std::ios::binary | std::ios::app);
+	std::uintmax_t currentSize = std::filesystem::exists(logPath, ec) ? std::filesystem::file_size(logPath, ec) : 0;
 
 	for (;;) {
 		std::deque<std::string> batch;
@@ -105,10 +108,27 @@ void SipCoreController::LogLoop() {
 		if (ofs) {
 			for (const auto &line : batch) {
 				ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
-				if (line.empty() || line.back() != '\n')
+				currentSize += line.size();
+				if (line.empty() || line.back() != '\n') {
 					ofs.put('\n');
+					++currentSize;
+				}
 			}
 			ofs.flush();
+			if (currentSize >= kMaxLogBytes) {
+				ofs.close();
+				std::filesystem::path rot2 = logPath;
+				rot2 += L".2";
+				std::filesystem::path rot1 = logPath;
+				rot1 += L".1";
+				std::filesystem::remove(rot2, ec);
+				if (std::filesystem::exists(rot1, ec)) {
+					std::filesystem::rename(rot1, rot2, ec);
+				}
+				std::filesystem::rename(logPath, rot1, ec);
+				ofs.open(logPath, std::ios::binary | std::ios::trunc);
+				currentSize = 0;
+			}
 		}
 	}
 }
@@ -116,12 +136,13 @@ void SipCoreController::LogLoop() {
 void SipCoreController::LogFileAsync(const std::string &line) {
 	if (line.empty())
 		return;
+	std::string redacted = tsip_winui_sec::RedactSensitiveLogText(line);
 	{
 		std::lock_guard<std::mutex> lock(m_log_mutex);
 		if (m_stop_log)
 			return;
 		if (m_log_queue.size() < 4096) {
-			m_log_queue.push_back(line);
+			m_log_queue.push_back(std::move(redacted));
 		}
 	}
 	m_log_cv.notify_one();
@@ -196,18 +217,26 @@ void SipCoreController::ConnectAsync(const SipAccountConfig &acc,
 	{
 		std::lock_guard<std::mutex> lock(m_task_mutex);
 		EnsureLifecycleThread();
-		m_tasks.push_back([this, gen, acc, blfs, password, sink]() {
+		m_tasks.push_back([this, gen, acc, blfs, pwd = password, sink]() mutable {
+			auto clearPwd = [&pwd]() {
+				if (!pwd.empty()) {
+					SecureZeroMemory(&pwd[0], pwd.size());
+					pwd.clear();
+				}
+			};
 			StopAndDestroyCurrentCore();
 
 			if (!m_alive->load(std::memory_order_acquire) ||
 			    gen != m_generation.load(std::memory_order_acquire) ||
 			    acc.server.empty() || acc.user.empty()) {
+				clearPwd();
 				return;
 			}
 
 			std::string server_port = acc.server;
 			if (server_port.find(':') == std::string::npos) {
-				server_port += ":" + std::to_string(acc.port > 0 ? acc.port : 5060);
+				const int defPort = (acc.transport == TSIP_TRANSPORT_TLS) ? 5061 : 5060;
+				server_port += ":" + std::to_string(acc.port > 0 ? acc.port : defPort);
 			}
 
 			tsip_account_config_t c_acc{};
@@ -215,10 +244,12 @@ void SipCoreController::ConnectAsync(const SipAccountConfig &acc,
 			c_acc.outbound_proxy = acc.proxy.empty() ? nullptr : acc.proxy.c_str();
 			c_acc.user = acc.user.c_str();
 			c_acc.auth_user = acc.auth_user.empty() ? nullptr : acc.auth_user.c_str();
-			c_acc.password = password.c_str();
+			c_acc.password = pwd.c_str();
 			c_acc.display_name = acc.display_name.empty() ? nullptr : acc.display_name.c_str();
 			c_acc.transport = acc.transport;
 			c_acc.reg_expires = acc.reg_expires;
+			c_acc.media_enc = acc.media_enc;
+			c_acc.tls_ca_file = acc.tls_ca_file.empty() ? nullptr : acc.tls_ca_file.c_str();
 
 			std::vector<tsip_blf_config_t> blf_cfgs;
 			blf_cfgs.reserve(blfs.size());
@@ -249,6 +280,7 @@ void SipCoreController::ConnectAsync(const SipAccountConfig &acc,
 			cfg.user_data = ctx.get();
 
 			tsip_core_t *new_core = tsip_core_create(&cfg);
+			clearPwd();
 			if (!new_core) {
 				m_active_or_starting.store(false, std::memory_order_release);
 				if (sink->dispatcher && sink->alive->load(std::memory_order_acquire)) {

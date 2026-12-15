@@ -21,6 +21,13 @@ static void close_sock(sock_t s) { close(s); }
 #endif
 
 #include <atomic>
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#endif
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -148,7 +155,7 @@ std::string strip_angle_brackets(const std::string &uri, const std::string &fall
 
 int test_api_argument_validation() {
 	std::printf("Running test_api_argument_validation...\n");
-	CHECK(TSIP_CORE_API_VERSION == 2);
+	CHECK(TSIP_CORE_API_VERSION == 4);
 	CHECK(tsip_core_create(nullptr) == nullptr);
 
 	tsip_core_config_t bad_ver{};
@@ -290,8 +297,35 @@ public:
 	std::atomic<int> cancel_count{0};
 	std::atomic<int> refer_count{0};
 	std::atomic<int> bye_count{0};
+	std::atomic<int> notify_branch_seq{0};
 
 	std::thread thread;
+
+	struct ActiveSub {
+		bool valid{false};
+		sockaddr_in peer{};
+		int peer_len{0};
+		std::string req_uri;
+		std::string contact;
+		std::string call_id;
+		std::string from;
+		std::string to_tagged;
+	};
+	std::mutex sub_mtx;
+	ActiveSub last_sub;
+
+	bool send_delayed_blf_notify(int cseq_num, const std::string &sub_state, const std::string &xml_body) {
+		ActiveSub sub;
+		{
+			std::lock_guard<std::mutex> lock(sub_mtx);
+			if (!last_sub.valid)
+				return false;
+			sub = last_sub;
+		}
+		send_dialog_notify(sub.peer, sub.peer_len, sub.req_uri, sub.contact,
+		                   sub.call_id, sub.from, sub.to_tagged, cseq_num, sub_state, xml_body);
+		return true;
+	}
 
 	int start() {
 		sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -341,9 +375,10 @@ private:
 	                        const std::string &sub_state,
 	                        const std::string &xml_body) {
 		std::string target = strip_angle_brackets(sub_contact, sub_req_uri);
+		int branch_seq = ++notify_branch_seq;
 		std::string notify =
 		    "NOTIFY " + target + " SIP/2.0\r\n"
-		    "Via: SIP/2.0/UDP 127.0.0.1:" + std::to_string(port) + ";branch=z9hG4bKmock" + std::to_string(cseq_num) + "\r\n"
+		    "Via: SIP/2.0/UDP 127.0.0.1:" + std::to_string(port) + ";branch=z9hG4bKmock" + std::to_string(branch_seq) + "\r\n"
 		    "From: " + to_hdr + "\r\n"
 		    "To: " + from_hdr + "\r\n"
 		    "Call-ID: " + call_id + "\r\n"
@@ -445,6 +480,18 @@ private:
 				    "Expires: " + std::string(is_unsub ? "0" : "60") + "\r\n"
 				    "Content-Length: 0\r\n\r\n";
 				send_raw(peer, peer_len, resp);
+
+				if (!is_unsub) {
+					std::lock_guard<std::mutex> lock(sub_mtx);
+					last_sub.valid = true;
+					last_sub.peer = peer;
+					last_sub.peer_len = peer_len;
+					last_sub.req_uri = extract_request_uri(msg);
+					last_sub.contact = contact;
+					last_sub.call_id = call_id;
+					last_sub.from = from;
+					last_sub.to_tagged = to_tagged;
+				}
 
 				if (is_unsub) {
 					std::string req_uri = extract_request_uri(msg);
@@ -838,14 +885,50 @@ int test_blf_malformed_xml_and_resubscribe() {
 	CHECK(srv.subscribe_count.load() == 2);
 
 	// 2nd SUBSCRIBE gets 200 OK without an initial NOTIFY from MockSipServer:
-	// verify the FreePBX/Asterisk post-200-OK fallback transitions to TSIP_BLF_TERMINATED
+	// verify the extension stays TSIP_BLF_UNKNOWN (never fabricating Available),
+	// then recovers when delayed authoritative NOTIFYs arrive.
 	{
 		std::unique_lock<std::mutex> lock(rec.mtx);
 		bool fallback_ok = rec.cv.wait_for(lock, std::chrono::seconds(4), [&] {
 			return rec.blf_events.size() >= 6;
 		});
 		CHECK(fallback_ok);
-		CHECK(rec.blf_events[5].data.blf.state == TSIP_BLF_TERMINATED);
+		CHECK(rec.blf_events[5].data.blf.state == TSIP_BLF_UNKNOWN);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	{
+		std::lock_guard<std::mutex> lock(rec.mtx);
+		CHECK(rec.blf_events.size() == 6);
+	}
+
+	CHECK(srv.send_delayed_blf_notify(
+	    1, "active;expires=60",
+	    "<?xml version=\"1.0\"?>\r\n"
+	    "<dialog-info xmlns=\"urn:ietf:params:xml:ns:dialog-info\" version=\"1\" state=\"full\" entity=\"sip:102@127.0.0.1\">\r\n"
+	    "  <dialog id=\"2\" direction=\"recipient\"><state>early</state></dialog>\r\n"
+	    "</dialog-info>\r\n"));
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		bool delayed_early_ok = rec.cv.wait_for(lock, std::chrono::seconds(4), [&] {
+			return rec.blf_events.size() >= 7;
+		});
+		CHECK(delayed_early_ok);
+		CHECK(rec.blf_events[6].data.blf.state == TSIP_BLF_EARLY);
+	}
+
+	CHECK(srv.send_delayed_blf_notify(
+	    2, "active;expires=60",
+	    "<?xml version=\"1.0\"?>\r\n"
+	    "<dialog-info xmlns=\"urn:ietf:params:xml:ns:dialog-info\" version=\"2\" state=\"full\" entity=\"sip:102@127.0.0.1\">\r\n"
+	    "  <dialog id=\"2\" direction=\"recipient\"><state>terminated</state></dialog>\r\n"
+	    "</dialog-info>\r\n"));
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		bool delayed_term_ok = rec.cv.wait_for(lock, std::chrono::seconds(4), [&] {
+			return rec.blf_events.size() >= 8;
+		});
+		CHECK(delayed_term_ok);
+		CHECK(rec.blf_events[7].data.blf.state == TSIP_BLF_TERMINATED);
 	}
 
 	guard.reset();
@@ -1580,6 +1663,306 @@ int test_blf_add_remove_reconnect_and_call_sequence() {
 	return 0;
 }
 
+static int test_m3b_duplicate_hangup_and_rapid_cycles() {
+	MockSipServer srv;
+	srv.answer_invites = true;
+	CHECK(srv.start() == 0);
+
+	RecordedEvents rec;
+	std::string server_str = "127.0.0.1:" + std::to_string(srv.port);
+	tsip_account_config_t acc{};
+	acc.server = server_str.c_str();
+	acc.user = "100";
+	acc.password = "";
+	acc.transport = TSIP_TRANSPORT_UDP;
+	acc.reg_expires = 60;
+
+	tsip_core_config_t cfg{};
+	cfg.api_version = TSIP_CORE_API_VERSION;
+	cfg.bind_addr = "127.0.0.1:0";
+	cfg.audio_src_mod = "nullaudio";
+	cfg.audio_play_mod = "nullaudio";
+	cfg.accounts = &acc;
+	cfg.account_count = 1;
+	cfg.on_event = on_test_event;
+	cfg.user_data = &rec;
+
+	CoreGuard guard(tsip_core_create(&cfg));
+	CHECK(guard.core != nullptr);
+	CHECK(tsip_core_start(guard.core) == 0);
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] { return rec.started; }));
+	}
+
+	for (int i = 0; i < 4; ++i) {
+		uint32_t uid = 0;
+		CHECK(tsip_core_dial(guard.core, 0, "102", &uid) == 0);
+		{
+			std::unique_lock<std::mutex> lock(rec.mtx);
+			CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+				for (const auto &ev : rec.call_events) {
+					if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_ESTABLISHED)
+						return true;
+				}
+				return false;
+			}));
+		}
+		// Rapid double hangup must not crash or emit duplicate TSIP_CALL_CLOSED
+		CHECK(tsip_core_hangup(guard.core, uid, 0, nullptr) == 0);
+		CHECK(tsip_core_hangup(guard.core, uid, 0, nullptr) == 0);
+		{
+			std::unique_lock<std::mutex> lock(rec.mtx);
+			CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+				for (const auto &ev : rec.call_events) {
+					if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_CLOSED)
+						return true;
+				}
+				return false;
+			}));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(40));
+		{
+			std::lock_guard<std::mutex> lock(rec.mtx);
+			int closed_cnt = 0;
+			for (const auto &ev : rec.call_events) {
+				if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_CLOSED)
+					++closed_cnt;
+			}
+			CHECK(closed_cnt == 1);
+		}
+	}
+
+	guard.reset();
+	srv.shutdown();
+	return 0;
+}
+
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+static int test_m3b_tls_cert_validation_and_srtp_policy() {
+	CHECK(tsip_core_has_tls_srtp() == 1);
+
+	// 1. Real OpenSSL X509 chain + hostname/SAN validation test
+	EVP_PKEY *ca_key = EVP_RSA_gen(2048);
+	EVP_PKEY *srv_key = EVP_RSA_gen(2048);
+	CHECK(ca_key != nullptr && srv_key != nullptr);
+
+	X509 *ca_cert = X509_new();
+	X509_set_version(ca_cert, 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(ca_cert), 1);
+	X509_gmtime_adj(X509_getm_notBefore(ca_cert), -3600);
+	X509_gmtime_adj(X509_getm_notAfter(ca_cert), 86400);
+	X509_set_pubkey(ca_cert, ca_key);
+	X509_NAME *ca_name = X509_NAME_new();
+	X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("tSIP-Test-CA"), -1, -1, 0);
+	X509_set_subject_name(ca_cert, ca_name);
+	X509_set_issuer_name(ca_cert, ca_name);
+	X509V3_CTX v3ctx;
+	X509V3_set_ctx_nodb(&v3ctx);
+	X509V3_set_ctx(&v3ctx, ca_cert, ca_cert, nullptr, nullptr, 0);
+	X509_EXTENSION *bc = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_basic_constraints, const_cast<char *>("critical,CA:TRUE"));
+	X509_add_ext(ca_cert, bc, -1);
+	X509_EXTENSION_free(bc);
+	X509_sign(ca_cert, ca_key, EVP_sha256());
+
+	X509 *srv_cert = X509_new();
+	X509_set_version(srv_cert, 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(srv_cert), 2);
+	X509_gmtime_adj(X509_getm_notBefore(srv_cert), -3600);
+	X509_gmtime_adj(X509_getm_notAfter(srv_cert), 86400);
+	X509_set_pubkey(srv_cert, srv_key);
+	X509_NAME *srv_name = X509_NAME_new();
+	X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("pbx.test.local"), -1, -1, 0);
+	X509_set_subject_name(srv_cert, srv_name);
+	X509_set_issuer_name(srv_cert, ca_name);
+	X509_NAME_free(srv_name);
+	X509_NAME_free(ca_name);
+	X509V3_set_ctx(&v3ctx, ca_cert, srv_cert, nullptr, nullptr, 0);
+	X509_EXTENSION *san = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name, const_cast<char *>("DNS:pbx.test.local,IP:127.0.0.1"));
+	X509_add_ext(srv_cert, san, -1);
+	X509_EXTENSION_free(san);
+	X509_sign(srv_cert, ca_key, EVP_sha256());
+
+	// 1a. Untrusted store must reject srv_cert
+	{
+		X509_STORE *empty_store = X509_STORE_new();
+		X509_STORE_CTX *sctx = X509_STORE_CTX_new();
+		X509_STORE_CTX_init(sctx, empty_store, srv_cert, nullptr);
+		CHECK(X509_verify_cert(sctx) == 0);
+		X509_STORE_CTX_free(sctx);
+		X509_STORE_free(empty_store);
+	}
+	// 1b. Trusted CA store + matching SAN accepts pbx.test.local, rejects wrong.test.local
+	{
+		X509_STORE *trusted = X509_STORE_new();
+		X509_STORE_add_cert(trusted, ca_cert);
+
+		X509_STORE_CTX *ok_ctx = X509_STORE_CTX_new();
+		X509_STORE_CTX_init(ok_ctx, trusted, srv_cert, nullptr);
+		X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(ok_ctx), "pbx.test.local", 0);
+		CHECK(X509_verify_cert(ok_ctx) == 1);
+		X509_STORE_CTX_free(ok_ctx);
+
+		X509_STORE_CTX *bad_host = X509_STORE_CTX_new();
+		X509_STORE_CTX_init(bad_host, trusted, srv_cert, nullptr);
+		X509_VERIFY_PARAM_set1_host(X509_STORE_CTX_get0_param(bad_host), "wrong.test.local", 0);
+		CHECK(X509_verify_cert(bad_host) == 0);
+		X509_STORE_CTX_free(bad_host);
+
+		X509_STORE_free(trusted);
+	}
+
+	X509_free(srv_cert);
+	X509_free(ca_cert);
+	EVP_PKEY_free(srv_key);
+	EVP_PKEY_free(ca_key);
+
+	// 2. Mandatory SRTP policy must reject plaintext RTP/AVP response from MockSipServer
+	{
+		MockSipServer srv;
+		srv.answer_invites = true;
+		CHECK(srv.start() == 0);
+		std::string server_str = "127.0.0.1:" + std::to_string(srv.port);
+
+		RecordedEvents rec;
+		tsip_account_config_t acc{};
+		acc.server = server_str.c_str();
+		acc.user = "100";
+		acc.password = "";
+		acc.transport = TSIP_TRANSPORT_UDP;
+		acc.reg_expires = 60;
+		acc.media_enc = TSIP_MEDIA_ENC_SRTP_MANDATORY;
+
+		tsip_core_config_t cfg{};
+		cfg.api_version = TSIP_CORE_API_VERSION;
+		cfg.bind_addr = "127.0.0.1:0";
+		cfg.audio_src_mod = "nullaudio";
+		cfg.audio_play_mod = "nullaudio";
+		cfg.log_sip = 1;
+		cfg.accounts = &acc;
+		cfg.account_count = 1;
+		cfg.on_event = on_test_event;
+		cfg.user_data = &rec;
+
+		CoreGuard guard(tsip_core_create(&cfg));
+		CHECK(guard.core != nullptr);
+		CHECK(tsip_core_start(guard.core) == 0);
+		{
+			std::unique_lock<std::mutex> lock(rec.mtx);
+			CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] { return rec.started; }));
+		}
+
+		uint32_t uid = 0;
+		CHECK(tsip_core_dial(guard.core, 0, "102", &uid) == 0);
+		{
+			std::unique_lock<std::mutex> lock(rec.mtx);
+			bool saw_close = rec.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+				for (const auto &ev : rec.call_events) {
+					if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_CLOSED)
+						return true;
+				}
+				return false;
+			});
+			CHECK(saw_close);
+		}
+		{
+			std::lock_guard<std::mutex> lock(rec.mtx);
+			for (const auto &l : rec.logs) {
+				if (l.find("inline:") != std::string::npos) {
+					CHECK(l.find("inline:[REDACTED]") != std::string::npos);
+				}
+			}
+		}
+		guard.reset();
+		srv.shutdown();
+	}
+
+	return 0;
+}
+#endif
+
+static int test_m4_call_outcome_classification_and_metadata() {
+	// Direct deterministic outcome classification matrix
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 1, 0, 200, "Normal") == TSIP_CALL_DISP_ANSWERED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 1, 1, 200, "Local hangup") == TSIP_CALL_DISP_ANSWERED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 1, 486, "Declined") == TSIP_CALL_DISP_DECLINED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 0, 1, 0, "Local hangup") == TSIP_CALL_DISP_OUTBOUND_CANCELED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 487, "Request Terminated") == TSIP_CALL_DISP_CALLER_CANCELED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 480, "Temporarily Unavailable") == TSIP_CALL_DISP_MISSED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 487, "Call completed elsewhere") == TSIP_CALL_DISP_ANSWERED_ELSEWHERE);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 0, 0, 486, "Busy Here") == TSIP_CALL_DISP_FAILED);
+	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_UNKNOWN, 0, 0, 0, "") == TSIP_CALL_DISP_UNKNOWN);
+
+	// Loopback call metadata verification (direction, disposition, UTC timestamps)
+	MockSipServer srv;
+	srv.answer_invites = true;
+	CHECK(srv.start() == 0);
+
+	RecordedEvents rec;
+	std::string server_str = "127.0.0.1:" + std::to_string(srv.port);
+	tsip_account_config_t acc{};
+	acc.server = server_str.c_str();
+	acc.user = "100";
+	acc.password = "";
+	acc.transport = TSIP_TRANSPORT_UDP;
+	acc.reg_expires = 60;
+
+	tsip_core_config_t cfg{};
+	cfg.api_version = TSIP_CORE_API_VERSION;
+	cfg.bind_addr = "127.0.0.1:0";
+	cfg.audio_src_mod = "nullaudio";
+	cfg.audio_play_mod = "nullaudio";
+	cfg.accounts = &acc;
+	cfg.account_count = 1;
+	cfg.on_event = on_test_event;
+	cfg.user_data = &rec;
+
+	CoreGuard guard(tsip_core_create(&cfg));
+	CHECK(guard.core != nullptr);
+	CHECK(tsip_core_start(guard.core) == 0);
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] { return rec.started; }));
+	}
+
+	uint32_t uid = 0;
+	CHECK(tsip_core_dial(guard.core, 0, "102", &uid) == 0);
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		CHECK(rec.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+			for (const auto &ev : rec.call_events) {
+				if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_ESTABLISHED)
+					return true;
+			}
+			return false;
+		}));
+	}
+	CHECK(tsip_core_hangup(guard.core, uid, 0, nullptr) == 0);
+	{
+		std::unique_lock<std::mutex> lock(rec.mtx);
+		tsip_event_t closed_ev{};
+		bool found = rec.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+			for (const auto &ev : rec.call_events) {
+				if (ev.data.call.call_uid == uid && ev.data.call.state == TSIP_CALL_CLOSED) {
+					closed_ev = ev;
+					return true;
+				}
+			}
+			return false;
+		});
+		CHECK(found);
+		CHECK(closed_ev.data.call.direction == TSIP_CALL_DIR_OUTBOUND);
+		CHECK(closed_ev.data.call.disposition == TSIP_CALL_DISP_ANSWERED);
+		CHECK(closed_ev.data.call.started_utc_ms > 0);
+		CHECK(closed_ev.data.call.connected_utc_ms >= closed_ev.data.call.started_utc_ms);
+		CHECK(closed_ev.data.call.ended_utc_ms >= closed_ev.data.call.connected_utc_ms);
+	}
+
+	guard.reset();
+	srv.shutdown();
+	return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1602,6 +1985,11 @@ int main() {
 	rc |= test_local_hangup_remote_hangup_cancel_reject_and_redial();
 	rc |= test_blf_add_remove_reconnect_and_call_sequence();
 	rc |= test_reconnection_stress_25_cycles();
+	rc |= test_m3b_duplicate_hangup_and_rapid_cycles();
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+	rc |= test_m3b_tls_cert_validation_and_srtp_policy();
+#endif
+	rc |= test_m4_call_outcome_classification_and_metadata();
 
 	if (rc == 0) {
 		std::printf("ALL UNIT TESTS PASSED\n");

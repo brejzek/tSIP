@@ -145,7 +145,7 @@ static int verify_handler(int ok, X509_STORE_CTX *ctx)
 	depth = X509_STORE_CTX_get_error_depth(ctx);
 	
 	if (err) {
-		DEBUG_WARNING("%s: depth = %d, err = %d (%s)\n", __FUNC__, depth, err, X509_verify_cert_error_string(err));
+		DEBUG_WARNING("%s: depth = %d, err = %d (%s)\n", __func__, depth, err, X509_verify_cert_error_string(err));
 		if (err == X509_V_ERR_IP_ADDRESS_MISMATCH) {
 			DEBUG_WARNING("TLS: server is specified as IP address, but the certificate does not contain it (subjectAltName iPAddress): "
 				"use host name of the server, a certificate with IP address, or disable server certificate verification\n");
@@ -191,7 +191,14 @@ int tls_alloc(struct tls **tlsp, enum tls_method method, const char *keyfile,
 	switch (method) {
 
 	case TLS_METHOD_SSLV23:
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+		tls->ctx = SSL_CTX_new(TLS_method());
+		if (tls->ctx) {
+			SSL_CTX_set_min_proto_version(tls->ctx, TLS1_2_VERSION);
+		}
+#else
 		tls->ctx = SSL_CTX_new(SSLv23_method());
+#endif
 		break;
 
 #ifdef USE_OPENSSL_DTLS
@@ -297,7 +304,7 @@ int tls_add_windows_ca(struct tls *tls)
 		return EINVAL;
 
 	store = SSL_CTX_get_cert_store(tls->ctx);
-	hStore = CertOpenSystemStore(NULL, "ROOT");
+	hStore = CertOpenSystemStoreA(0, "ROOT");
 
     if(hStore) {
 		PCCERT_CONTEXT pContext = NULL;

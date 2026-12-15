@@ -75,6 +75,15 @@ static void destructor(void *arg)
 
 	mem_deref(st->srtp_tx);
 	mem_deref(st->srtp_rx);
+
+	{
+		volatile uint8_t *p = st->key_tx;
+		for (size_t i = 0; i < sizeof(st->key_tx); ++i)
+			p[i] = 0;
+		p = st->key_rx;
+		for (size_t i = 0; i < sizeof(st->key_rx); ++i)
+			p[i] = 0;
+	}
 }
 
 

@@ -66,8 +66,8 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>tsip_core.lib;baresip_core.lib;re.lib;rem.lib;g722.lib;ws2_32.lib;iphlpapi.lib;winmm.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\build_m1\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>tsip_core.lib;baresip_core.lib;re.lib;rem.lib;g722.lib;ws2_32.lib;iphlpapi.lib;winmm.lib;ole32.lib;advapi32.lib;crypt32.lib;shell32.lib;libssl.lib;libcrypto.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(ProjectDir)..\build_m1\Debug;C:\Program Files\OpenSSL-Win64\lib\VC\x64\MD;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -85,8 +85,8 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>tsip_core.lib;baresip_core.lib;re.lib;rem.lib;g722.lib;ws2_32.lib;iphlpapi.lib;winmm.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\build_m1\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>tsip_core.lib;baresip_core.lib;re.lib;rem.lib;g722.lib;ws2_32.lib;iphlpapi.lib;winmm.lib;ole32.lib;advapi32.lib;crypt32.lib;shell32.lib;libssl.lib;libcrypto.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(ProjectDir)..\build_m1\Release;C:\Program Files\OpenSSL-Win64\lib\VC\x64\MD;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -95,8 +95,21 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="BlfConfigHelper.h" />
+    <ClInclude Include="BlfSidecarModel.h" />
+    <ClInclude Include="ConfigExportImport.h" />
+    <ClInclude Include="ContactMatching.h" />
+    <ClInclude Include="PhonebookModel.h" />
+    <ClInclude Include="CallHistoryModel.h" />
     <ClInclude Include="SipCoreController.h" />
     <ClInclude Include="WindowsAudioManager.h" />
+    <ClInclude Include="WindowsCredentialStore.h" />
+    <ClInclude Include="LogRedactor.h" />
+    <ClInclude Include="AudioRecoveryHelper.h" />
+    <ClInclude Include="ReconnectPolicy.h" />
+    <ClInclude Include="NetworkMonitor.h" />
+    <ClInclude Include="PhoneSoundLogic.h" />
+    <ClInclude Include="PhoneSoundManager.h" />
+    <ClInclude Include="WindowsNotificationManager.h" />
     <ClInclude Include="App.xaml.h">
       <DependentUpon>App.xaml</DependentUpon>
     </ClInclude>
@@ -127,12 +140,26 @@
     <ClCompile Include="WindowsAudioManager.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="WindowsCredentialStore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="NetworkMonitor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="PhoneSoundManager.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="WindowsNotificationManager.cpp" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.CppWinRT" Version="2.0.240405.15" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250205002" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CopyOpenSSLRuntimeDlls" AfterTargets="Build">
+    <Copy SourceFiles="C:\Program Files\OpenSSL-Win64\bin\libssl-4-x64.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('C:\Program Files\OpenSSL-Win64\bin\libssl-4-x64.dll')" />
+    <Copy SourceFiles="C:\Program Files\OpenSSL-Win64\bin\libcrypto-4-x64.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('C:\Program Files\OpenSSL-Win64\bin\libcrypto-4-x64.dll')" />
+  </Target>
   <Target Name="AddProcessedXamlFilesToCopyLocal" />
   <Target Name="_RunXamlBeforeClCompile" BeforeTargets="ClCompile" DependsOnTargets="ResolveReferences;MarkupCompilePass1;MarkupCompilePass2">
     <ItemGroup>

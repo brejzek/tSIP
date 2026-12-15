@@ -204,37 +204,43 @@ All commands run from `C:\Dev\tSIP` after final Milestone 3A edits (`exit code 0
 & "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe" --test-dir build_m1 -C Release --output-on-failure --verbose
 ```
 
-- **Debug (`100% tests passed, 0 tests failed out of 4`, Total: `35.63 sec`):**
-  1. `tsip_core_smoke` — **Passed** (`0.08 sec`)
-  2. `tsip_core_unit_tests` (12 suites incl. local/remote hangup/cancel/reject/redial, BLF add/remove/reconnect/call sequence, and 25-cycle stress) — **Passed** (`35.46 sec`)
-  3. `tsip_winui_audio_tests` — **Passed** (`0.05 sec`)
+- **Debug (`100% tests passed, 0 tests failed out of 4`, Total: `37.36 sec`):**
+  1. `tsip_core_smoke` — **Passed** (`0.04 sec`)
+  2. `tsip_core_unit_tests` (12 suites incl. missing/delayed/malformed/valid BLF NOTIFY, local/remote hangup/cancel/reject/redial, BLF add/remove/reconnect/call sequence, and 25-cycle stress) — **Passed** (`37.27 sec`)
+  3. `tsip_winui_audio_tests` — **Passed** (`0.03 sec`)
   4. `tsip_winui_blf_tests` — **Passed** (`0.01 sec`)
-- **Release (`100% tests passed, 0 tests failed out of 4`, Total: `35.60 sec`):**
-  1. `tsip_core_smoke` — **Passed** (`0.06 sec`)
-  2. `tsip_core_unit_tests` (12 suites incl. local/remote hangup/cancel/reject/redial, BLF add/remove/reconnect/call sequence, and 25-cycle stress) — **Passed** (`35.43 sec`)
+- **Release (`100% tests passed, 0 tests failed out of 4`, Total: `37.42 sec`):**
+  1. `tsip_core_smoke` — **Passed** (`0.09 sec`)
+  2. `tsip_core_unit_tests` (12 suites incl. missing/delayed/malformed/valid BLF NOTIFY, local/remote hangup/cancel/reject/redial, BLF add/remove/reconnect/call sequence, and 25-cycle stress) — **Passed** (`37.24 sec`)
   3. `tsip_winui_audio_tests` — **Passed** (`0.05 sec`)
-  4. `tsip_winui_blf_tests` — **Passed** (`0.04 sec`)
+  4. `tsip_winui_blf_tests` — **Passed** (`0.03 sec`)
 
 ---
 
-## 10. Manual Live FreePBX Verification Checklist (Pending User Execution)
+## 10. Manual Live Acceptance Test Procedure (Pending User Execution)
 
-Before declaring Milestone 3A 100% production-ready on live PBX infrastructure, manually verify the following against FreePBX (`192.168.16.10`):
+Execute these steps against FreePBX (`192.168.16.10`) using `tsip_winui\build_winui\Release\x64\tsip_winui.exe` before declaring Milestone 3A complete for live deployment:
 
-1. **Critical Bug Fixes Re-Test (BLF Settings & Call Hangup Idle Recovery):**
-   - **BLF Editing While Registered & Disconnected (Bug 1):** Open Settings while disconnected -> click **Add Extension**, add/rename/delete BLF entries, click **Save Only**; repeat while registered (`Save & Connect`) -> confirm zero crashes, `settings.json` persists cleanly across restarts, invalid/duplicate extensions show inline validation errors, and BLF lamps update normally.
-   - **Local Hangup -> Idle -> Immediate Redial (Bug 2):** Place an outbound call to a ringing extension (`180 Ringing`) and click **Hang Up** (`CANCEL`); place a second connected call (`200 OK`) and click **Hang Up** (`BYE`) -> confirm both immediately return the dialer to `Idle - Ready`, leave registration & BLF active, allow immediate redial without hanging or crashing, and survive remote hangup / busy decline (`486`).
-2. **Missing Mic / Receive-Only Safeguard:** Launch `tsip_winui.exe` with no mic connected -> verify warning banner appears -> select `Receive-Only Mode` -> confirm call connects with speaker audio and zero unexpected fallback warnings.
-3. **Real Mic + Speaker Selection & Live Audio Quality:** Attach USB/headset mic + speaker -> select explicit endpoints in Settings -> place and answer test calls -> verify clear two-way audio on both **G.711 (PCMU)** and **G.722** and inspect `RtpDiagText` packet/jitter counters in `Diagnostics`.
-4. **USB Hotplug & Mid-Call Device Switch:** Unplug/replug USB headset or switch endpoints via Settings `Apply Audio Now` during an active call -> verify audio alert/recovery banner and resumed two-way media without dropping the call.
-5. **Inbound Calls:** Receive an incoming call from another extension -> verify incoming banner / taskbar flash, **Answer**, and **Decline (`486 Busy Here`)**.
-6. **In-Call Controls & DTMF:** Verify **Mute/Unmute** silences transmitted mic audio, **Hold/Resume** plays MoH cleanly, and keypad digits during an IVR/voicemail call decode reliably (verifying RFC 2833 120ms key release).
-7. **Blind & Attended Transfers:**
-   - Blind transfer (`REFER`) to valid extension -> confirm `Transfer in progress` -> `Transfer succeeded (200 OK NOTIFY)`.
-   - Blind transfer to unreachable/busy target -> confirm `Transfer failed` and original call remains alive and connected.
-   - Attended transfer -> Hold leg A, consult leg B, click **Complete Transfer** -> confirm A and B bridge cleanly and local UI clears both calls.
-8. **BLF Stability & Network Recovery:** Toggle Wi-Fi/NIC or click **Reconnect** -> confirm registration recovers and BLF indicators reflect live idle/ringing/busy states without duplicate `NOTIFY` glitches.
-9. **Logging Hygiene:** Inspect `%LOCALAPPDATA%\tSIP\tsip_winui.log` with `Verbose SIP Trace` off (default) and toggled on -> confirm SIP messages are absent by default and all `Authorization:` / password fields show `[REDACTED]` when trace is enabled.
+1. **BLF State Correctness & `CustomPresence` Recovery:**
+   - Connect to FreePBX (`192.168.16.10`) and wait 3 seconds without clicking any BLF tile.
+   - Confirm extensions with no initial `NOTIFY` remain `Unknown (awaiting PBX)` (never fabricated `Available`), while extensions that send an initial `NOTIFY` (e.g., Park `701`) show `Available`.
+   - Call/ring a monitored extension (or have it answer/hang up) -> confirm the tile transitions immediately to `Ringing` / `Busy` / `Available` upon receiving the authoritative `NOTIFY`.
+2. **WASAPI Microphone/Speaker Selection & Two-Way RTP (G.711 & G.722):**
+   - With a physical or USB headset attached, select explicit Microphone and Speaker endpoints in Settings -> place and answer a test call -> confirm clear two-way audio on **G.711 (PCMU)** and **G.722**, and verify `RtpDiagText` TX/RX packet and jitter counters increment in `Diagnostics`.
+   - Test **Receive-Only Mode** when no mic is connected -> confirm warning banner behavior and speaker playback without unexpected `nullaudio` substitution.
+3. **USB Headset Hotplug & Mid-Call Device Switch:**
+   - During an active call, unplug/replug a USB headset or switch endpoints in Settings -> **Apply Audio Now** -> confirm `AudioAlertBanner` surfaces/clears and two-way audio recovers without dropping the call.
+4. **Inbound Calls (Answer & Decline):**
+   - Call extension `104` from another phone -> confirm `IncomingCallBanner` + taskbar flash -> test **Answer** (verify two-way audio + hang up returns to idle) and test **Decline** (`486 Busy Here`).
+5. **In-Call Controls (Mute, Hold/Resume, DTMF):**
+   - During an active call, verify **Mute/Unmute** silences mic TX, **Hold/Resume** plays MoH and restores two-way audio, and keypad digits to an IVR/voicemail box decode reliably.
+6. **Blind & Attended Transfers:**
+   - **Blind Transfer:** Place active call -> enter/click target BLF (`Blind Transfer` mode) -> confirm `Transfer in progress` -> `Transfer succeeded (200 OK NOTIFY)` and idle reset; repeat to an invalid/busy target -> confirm `Transfer failed` while original call stays active.
+   - **Attended Transfer:** Place leg A -> Hold -> consult leg B -> click **Complete Transfer** -> confirm A and B bridge and local UI returns to idle. Repeat and cancel leg B instead of transferring -> confirm leg A can be resumed cleanly.
+7. **BLF During Calls & Registration/Subscription Recovery:**
+   - Monitor BLF tiles during active calls and transfers, then click **Reconnect** (or toggle network briefly) -> confirm registration recovers and BLF subscriptions re-establish without duplicates.
+8. **Logging Hygiene:**
+   - Confirm `%LOCALAPPDATA%\tSIP\tsip_winui.log` omits SIP message dumps when `Verbose SIP Trace` is unchecked and redacts `Authorization:` / passwords (`[REDACTED]`) when checked.
 
 ---
 
@@ -271,8 +277,9 @@ Before declaring Milestone 3A 100% production-ready on live PBX infrastructure, 
 - **Root Cause:** Upstream Asterisk regression (**Asterisk GitHub Issue #2179** in `22.11.0` / older FreePBX hint configurations where `CustomPresence:<ext>` has no initialized AstDB entry) causes `res_pjsip_exten_state` to accept `SUBSCRIBE` (`Event: dialog`) with `200 OK` while skipping the initial `NOTIFY`.
 - **Fix Implemented (`re/include/re_sipevent.h`, `re/src/sipevent/subscribe.c`, `re/src/sipevent/sipevent_listen.c`, `baresip/modules/dialog_info/dialog_info_subscriber.c`):**
   - Exposed `sipsub_is_subscribed(const struct sipsub *sub)` in `re` (`sub->subscribed && !sub->terminated && !sub->termconf`).
-  - Added a 1500ms `init_tmr` fallback in `dialog_info_subscriber.c`: if `sipevent_subscribe` has received `2xx` (`sipsub_is_subscribed(dlg_info->sub) == true`) and no `NOTIFY` has arrived (`!dlg_info->got_notify`), it logs `[BLF] No initial NOTIFY after SUBSCRIBE 200 OK <...>; defaulting to TERMINATED (Available)` and transitions the contact to `DIALOG_INFO_TERMINATED` (`TSIP_BLF_TERMINATED`).
-  - Any real `NOTIFY` (valid or malformed) immediately cancels `init_tmr` and sets `got_notify = true` so real PBX state always takes precedence; failed/closed subscriptions (`close_handler`) cancel `init_tmr` and reset the contact to `UNKNOWN`.
+  - Added a 1500ms `init_tmr` check in `dialog_info_subscriber.c` (`init_fallback_handler()`):
+    - **Milestone 3A.1 Correction:** A successful `SUBSCRIBE 200 OK` without an initial `NOTIFY` does **not** prove the extension is idle. `init_fallback_handler()` now keeps `got_notify = false`, logs `[BLF] No initial NOTIFY after SUBSCRIBE 200 OK <...>; keeping UNKNOWN until authoritative NOTIFY arrives`, and invokes `contact_set_dialog_info(dlg_info->contact, NULL, 0)` so the extension remains `TSIP_BLF_UNKNOWN` (never fabricating `Available`).
+    - Any subsequent delayed or state-change `NOTIFY` (valid or malformed) immediately cancels `init_tmr`, sets `got_notify = true`, and applies the authoritative PBX state; failed/closed subscriptions (`close_handler`) cancel `init_tmr` and keep/reset the contact to `UNKNOWN`.
 
 ### 11.4 Diagnostic Logging Added (Zero Passwords / Auth Headers)
 - **`re/src/sipevent/sipevent_listen.c` & `baresip/modules/dialog_info/dialog_info_subscriber.c`:** `[BLF]` dialog `NOTIFY` rejections, `NOTIFY` content-type/length, single-line sanitized XML preview, parsed state, post-`200 OK` fallback activation, and `SUBSCRIBE` close/error reasons.
@@ -298,10 +305,28 @@ Before declaring Milestone 3A 100% production-ready on live PBX infrastructure, 
 ### 11.6 Verification Summary
 - **`tsip_winui_blf_tests` (Debug & Release, Passed):** Validated extension/SIP URI checks, blank-row skipping, missing-extension/bad-char rejection, numeric & case-insensitive URI duplicate rejection, and 20-iteration add/rename/remove sequences.
 - **`tsip_core_unit_tests` (Debug & Release, Passed against local UDP `MockSipServer`):**
-  - `test_blf_malformed_xml_and_resubscribe`: Verified malformed XML rejection (`TSIP_BLF_UNKNOWN`), subsequent valid XML recovery, transport-reset resubscription, and post-`200 OK` missing-initial-`NOTIFY` fallback to `TSIP_BLF_TERMINATED`.
+  - `test_blf_malformed_xml_and_resubscribe`: Verified malformed XML rejection (`TSIP_BLF_UNKNOWN`), subsequent valid XML recovery, transport-reset resubscription, missing initial `NOTIFY` after `SUBSCRIBE 200 OK` keeping `TSIP_BLF_UNKNOWN` (never fabricating `Available`), and recovery when delayed authoritative `NOTIFY`s (`early`, `terminated`) subsequently arrive.
   - `test_local_hangup_remote_hangup_cancel_reject_and_redial`: Verified local `BYE` hangup emitting `TSIP_CALL_CLOSED`, safe duplicate `tsip_core_hangup()` on an already-closed UID, ringing `180` -> `CANCEL` -> `TSIP_CALL_CLOSED`, immediate redial, remote `BYE` hangup, and `486 Busy Here` rejection + recovery call.
   - `test_blf_add_remove_reconnect_and_call_sequence`: Verified repeated BLF list additions/removals across core reconnects combined with outbound calls, hangups, and redials.
 - **Live WinUI 3 UI & Live FreePBX Verification (`Release|x64` `tsip_winui.exe`):**
   - **Bug 1 (Live UI & FreePBX):** Verified via Win32 COM UIA3 (`CUIAutomation8`) and confirmed live by the user on FreePBX (`192.168.16.10`) adding extension `102` (`105,701,102`) and reconnecting without crashing.
   - **Bug 2 (Live FreePBX):** Confirmed in `%LOCALAPPDATA%\tSIP\tsip_winui.log` (`lines 226-232`, `259-265`): dialing `105` -> `180 Ringing` -> clicking Hangup immediately emitted `TSIP_CALL_CLOSED` (`[UI] Active call removed uid=1 remaining=0`), returned to idle, and allowed immediate redial.
-  - **Bug 3 (BLF Post-`200 OK` Fallback):** Unit-tested in Debug & Release CTest and ready for live FreePBX confirmation on `105` and `102`.
+  - **Bug 3 (Milestone 3A.1 Missing-NOTIFY Correctness):** Unit-tested in Debug & Release CTest (missing, delayed, malformed, and valid `NOTIFY` responses) and ready for live FreePBX confirmation.
+
+---
+
+## 12. Milestone 3A.1 Functional Calling Audit Summary
+
+| Capability | Live PBX-Verified | Locally Simulated / Unit-Tested | Remaining Live Test Needed |
+|---|---|---|---|
+| **SIP Registration (`REGISTER`) & Reconnect** | **Yes** (`200 OK` on FreePBX `192.168.16.10`) | **Yes** (Loopback + 25-cycle stress) | Network drop / Wi-Fi toggle recovery |
+| **Two-Way RTP Audio (`PCMU`) & `G.722`** | **Partial** (`PCMU` RX/TX pipeline logged in M2; `G.722` unverified live) | **Yes** (`PCMU` SDP diag metadata) | Live two-way voice test with physical mic (`PCMU` + `G.722`) |
+| **WASAPI Mic / Speaker Selection & Hotplug** | **Partial** (default WASAPI start verified; `0` active mics on dev host) | **Yes** (COM inventory + `tsip_core_set_audio_devices` recovery) | Live USB headset selection + mid-call unplug/replug |
+| **Outbound Call, Local Hangup (`CANCEL`/`BYE`), Redial** | **Yes** (`105` Ringing -> Hangup -> idle -> immediate redial) | **Yes** (`BYE`, `CANCEL`, remote `BYE`, `486`, duplicate hangup) | Live connected `200 OK` `BYE` hangup confirmation |
+| **Inbound Call Handling (Answer / Decline)** | **No** | Argument validation only | Live incoming ring banner + **Answer** + **Decline (`486`)** |
+| **Mute, Hold/Resume, RFC 2833 DTMF** | **Partial** (Hold/Resume verified live; Mute/DTMF not live-tested) | **Yes** (Loopback API + 120ms DTMF release timer) | Live mic **Mute** + IVR **DTMF** digit decoding |
+| **Blind Transfer (`REFER`)** | **Partial** (Success transfer to `701` verified in M2) | **Yes** (`503` failure keeping call open + `200 OK` success) | Live failed blind transfer confirmation on FreePBX |
+| **Attended Transfer (`REFER Replaces`)** | **No** | API validation + code audit only | Live two-call consultation + **Complete Transfer** & consult cancel |
+| **BLF (`SUBSCRIBE`/`NOTIFY` + Settings Edit)** | **Partial** (Park `701` `NOTIFY` + Settings add/reconnect verified) | **Yes** (Missing, delayed, malformed, valid XML + add/remove/reconnect) | Live ringing/busy/idle `NOTIFY` transitions on FreePBX |
+
+See [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for the prioritized post-3A backlog.

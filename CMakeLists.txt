@@ -14,7 +14,22 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# 1. re (Creytiv SIP/SDP/DNS/Event library, without OpenSSL/USE_TLS for M1)
+# 0. OpenSSL (TLS 1.2+ / SRTP) — never use legacy in-tree OpenSSL 1.1.1d
+# ---------------------------------------------------------------------------
+if(NOT DEFINED OPENSSL_ROOT_DIR AND EXISTS "C:/Program Files/OpenSSL-Win64")
+	set(OPENSSL_ROOT_DIR "C:/Program Files/OpenSSL-Win64")
+endif()
+find_package(OpenSSL 3.0 QUIET)
+set(TSIP_USE_TLS_SRTP OFF)
+if(OPENSSL_FOUND AND OPENSSL_VERSION VERSION_GREATER_EQUAL "3.0.0")
+	set(TSIP_USE_TLS_SRTP ON)
+	message(STATUS "tSIP: OpenSSL ${OPENSSL_VERSION} found — enabling TLS and SDES-SRTP")
+else()
+	message(STATUS "tSIP: OpenSSL >= 3.0 not found — building without TLS/SRTP")
+endif()
+
+# ---------------------------------------------------------------------------
+# 1. re (Creytiv SIP/SDP/DNS/Event library)
 # ---------------------------------------------------------------------------
 set(RE_SOURCES
 	re/src/av1/av1_pkt.c
@@ -105,7 +120,6 @@ set(RE_SOURCES
 	re/src/sdp/sdp_msg.c
 	re/src/sdp/sdp_str.c
 	re/src/sdp/session.c
-	re/src/sha/sha1.c
 	re/src/sip/addr.c
 	re/src/sip/auth.c
 	re/src/sip/cseq.c
@@ -170,6 +184,20 @@ set(RE_SOURCES
 	re/src/uri/uric.c
 )
 
+if(TSIP_USE_TLS_SRTP)
+	list(APPEND RE_SOURCES
+		re/src/aes/aes.c
+		re/src/srtp/misc.c
+		re/src/srtp/replay.c
+		re/src/srtp/srtcp.c
+		re/src/srtp/srtp.c
+		re/src/srtp/stream.c
+		re/src/tls/openssl/tls.c
+		re/src/tls/openssl/tls_tcp.c
+		re/src/tls/openssl/tls_udp.c
+	)
+endif()
+
 if(WIN32)
 	list(APPEND RE_SOURCES
 		re/src/dns/win32/srv.c
@@ -206,9 +234,19 @@ target_include_directories(re
 if(WIN32)
 	target_compile_definitions(re PUBLIC WIN32 HAVE_SELECT HAVE_IO_H)
 	target_link_libraries(re PUBLIC ws2_32 iphlpapi winmm)
+	if(TSIP_USE_TLS_SRTP)
+		target_link_libraries(re PUBLIC crypt32)
+	endif()
 else()
 	target_compile_definitions(re PUBLIC HAVE_SELECT HAVE_PTHREAD HAVE_INET_PTON HAVE_INET_NTOP)
 	target_link_libraries(re PUBLIC pthread)
+endif()
+
+if(TSIP_USE_TLS_SRTP)
+	target_compile_definitions(re PUBLIC USE_OPENSSL USE_TLS TLS_BIO_OPAQUE TSIP_HAS_TLS_SRTP=1)
+	target_link_libraries(re PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+else()
+	target_compile_definitions(re PUBLIC TSIP_HAS_TLS_SRTP=0)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -284,6 +322,13 @@ set(BARESIP_CORE_SOURCES
 	baresip/modules/dialog_info/dialog_info_subscriber.c
 )
 
+if(TSIP_USE_TLS_SRTP)
+	list(APPEND BARESIP_CORE_SOURCES
+		baresip/modules/srtp/sdes.c
+		baresip/modules/srtp/srtp_srtp.c
+	)
+endif()
+
 if(WIN32)
 	list(APPEND BARESIP_CORE_SOURCES
 		baresip/modules/wasapi/wasapi.cpp
@@ -315,6 +360,11 @@ if(WIN32)
 	target_link_libraries(baresip_core PUBLIC ole32)
 endif()
 target_link_libraries(baresip_core PUBLIC re rem g722)
+if(TSIP_USE_TLS_SRTP)
+	target_compile_definitions(baresip_core PUBLIC USE_OPENSSL USE_TLS TSIP_HAS_TLS_SRTP=1)
+else()
+	target_compile_definitions(baresip_core PUBLIC TSIP_HAS_TLS_SRTP=0)
+endif()
 
 # ---------------------------------------------------------------------------
 # 4. tsip_core (VCL-free C/C++ SIP core library)
@@ -370,4 +420,53 @@ if(WIN32)
 	)
 	target_include_directories(tsip_winui_blf_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tsip_winui)
 	add_test(NAME tsip_winui_blf_tests COMMAND tsip_winui_blf_tests)
+
+	add_executable(tsip_winui_sound_tests
+		tsip_core_test/phone_sound_tests.cpp
+		tsip_winui/PhoneSoundManager.cpp
+	)
+	target_include_directories(tsip_winui_sound_tests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_winui
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_core/include
+	)
+	target_link_libraries(tsip_winui_sound_tests PRIVATE ole32)
+	add_test(NAME tsip_winui_sound_tests COMMAND tsip_winui_sound_tests)
+
+	add_executable(tsip_winui_phonebook_history_tests
+		tsip_core_test/phonebook_history_tests.cpp
+		tsip_winui/WindowsCredentialStore.cpp
+	)
+	target_include_directories(tsip_winui_phonebook_history_tests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_winui
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_core/include
+	)
+	target_link_libraries(tsip_winui_phonebook_history_tests PRIVATE advapi32)
+	add_test(NAME tsip_winui_phonebook_history_tests COMMAND tsip_winui_phonebook_history_tests)
+
+	add_executable(tsip_winui_security_tests
+		tsip_core_test/security_resilience_tests.cpp
+		tsip_winui/WindowsCredentialStore.cpp
+		tsip_winui/WindowsAudioManager.cpp
+		tsip_winui/NetworkMonitor.cpp
+	)
+	target_include_directories(tsip_winui_security_tests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_winui
+		${CMAKE_CURRENT_SOURCE_DIR}/tsip_core/include
+	)
+	target_link_libraries(tsip_winui_security_tests PRIVATE advapi32 ole32 iphlpapi ws2_32)
+	add_test(NAME tsip_winui_security_tests COMMAND tsip_winui_security_tests)
+
+	if(TSIP_USE_TLS_SRTP)
+		set(_openssl_bin_dir "C:/Program Files/OpenSSL-Win64/bin")
+		foreach(_tgt tsip_core_test tsip_core_unit_tests)
+			add_custom_command(TARGET ${_tgt} POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${_openssl_bin_dir}/libssl-4-x64.dll"
+					"$<TARGET_FILE_DIR:${_tgt}>/libssl-4-x64.dll"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${_openssl_bin_dir}/libcrypto-4-x64.dll"
+					"$<TARGET_FILE_DIR:${_tgt}>/libcrypto-4-x64.dll"
+			)
+		endforeach()
+	endif()
 endif()

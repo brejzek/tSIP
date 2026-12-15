@@ -20,6 +20,8 @@ struct SipAccountConfig {
 	std::string server;
 	int port{5060};
 	tsip_transport_t transport{TSIP_TRANSPORT_UDP};
+	tsip_media_enc_t media_enc{TSIP_MEDIA_ENC_NONE};
+	std::string tls_ca_file;
 	std::string proxy;
 	std::string user;
 	std::string auth_user;

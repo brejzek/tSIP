@@ -11,6 +11,9 @@ extern const struct mod_export exports_wasapi;
 extern const struct mod_export exports_stun;
 extern const struct mod_export exports_presence;
 extern const struct mod_export exports_dialog_info;
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+extern const struct mod_export exports_srtp;
+#endif
 
 const struct mod_export *mod_table[] = {
 	&exports_g711,
@@ -22,6 +25,9 @@ const struct mod_export *mod_table[] = {
 	&exports_stun,
 	&exports_presence,
 	&exports_dialog_info,
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+	&exports_srtp,
+#endif
 	NULL
 };
 

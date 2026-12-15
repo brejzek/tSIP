@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define TSIP_CORE_API_VERSION 2
+#define TSIP_CORE_API_VERSION 4
 
 typedef struct tsip_core tsip_core_t;
 
@@ -16,6 +16,12 @@ typedef enum tsip_transport {
 	TSIP_TRANSPORT_TCP = 1,
 	TSIP_TRANSPORT_TLS = 2
 } tsip_transport_t;
+
+typedef enum tsip_media_enc {
+	TSIP_MEDIA_ENC_NONE = 0,
+	TSIP_MEDIA_ENC_SRTP_OPTIONAL = 1,
+	TSIP_MEDIA_ENC_SRTP_MANDATORY = 2
+} tsip_media_enc_t;
 
 typedef enum tsip_app_state {
 	TSIP_APP_UNKNOWN = 0,
@@ -59,6 +65,23 @@ typedef enum tsip_call_state {
 	TSIP_CALL_TRANSFER,
 	TSIP_CALL_TRANSFER_OOD
 } tsip_call_state_t;
+
+typedef enum tsip_call_direction {
+	TSIP_CALL_DIR_UNKNOWN = 0,
+	TSIP_CALL_DIR_INBOUND = 1,
+	TSIP_CALL_DIR_OUTBOUND = 2
+} tsip_call_direction_t;
+
+typedef enum tsip_call_disposition {
+	TSIP_CALL_DISP_UNKNOWN = 0,
+	TSIP_CALL_DISP_ANSWERED = 1,
+	TSIP_CALL_DISP_MISSED = 2,
+	TSIP_CALL_DISP_DECLINED = 3,
+	TSIP_CALL_DISP_CALLER_CANCELED = 4,
+	TSIP_CALL_DISP_OUTBOUND_CANCELED = 5,
+	TSIP_CALL_DISP_FAILED = 6,
+	TSIP_CALL_DISP_ANSWERED_ELSEWHERE = 7
+} tsip_call_disposition_t;
 
 typedef enum tsip_transfer_state {
 	TSIP_TRANSFER_IN_PROGRESS = 0,
@@ -106,6 +129,11 @@ typedef struct tsip_event {
 			char peer[128];
 			char peer_display[128];
 			char reason[128];
+			tsip_call_direction_t direction;
+			tsip_call_disposition_t disposition;
+			uint64_t started_utc_ms;
+			uint64_t connected_utc_ms;
+			uint64_t ended_utc_ms;
 		} call;
 		struct {
 			int level;
@@ -156,6 +184,8 @@ typedef struct tsip_account_config {
 	const char *display_name;   /* optional display name */
 	tsip_transport_t transport;
 	int reg_expires;            /* 0 = no auto-reg, >0 = seconds */
+	tsip_media_enc_t media_enc; /* media encryption policy (RTP / SDES-SRTP) */
+	const char *tls_ca_file;    /* optional PEM CA file path for private CAs */
 } tsip_account_config_t;
 
 typedef struct tsip_blf_config {
@@ -236,6 +266,16 @@ int tsip_core_set_sip_trace(tsip_core_t *core, int enabled);
 
 /** Request an asynchronous TSIP_EVENT_CALL_DIAGNOSTICS snapshot for call_uid. */
 int tsip_core_request_call_diagnostics(tsip_core_t *core, uint32_t call_uid);
+
+/** Returns 1 if tsip_core was built with OpenSSL 3.x+ TLS and SDES-SRTP support, 0 otherwise. */
+int tsip_core_has_tls_srtp(void);
+
+/** Classify call outcome deterministically from direction, answer state, hangup origin, SIP code, and reason. */
+tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t dir,
+                                                         int ever_established,
+                                                         int local_hangup,
+                                                         int sip_code,
+                                                         const char *reason);
 
 #ifdef __cplusplus
 }

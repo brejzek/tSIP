@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #define HAVE_INTTYPES_H 1
@@ -48,6 +49,42 @@ extern const struct mod_export *mod_table[];
 #include <vector>
 
 namespace {
+
+uint64_t utc_now_ms() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(
+	        std::chrono::system_clock::now().time_since_epoch())
+	        .count());
+}
+
+bool contains_ci(const char *haystack, const char *needle) {
+	if (!haystack || !needle || !needle[0])
+		return false;
+	const size_t hlen = std::strlen(haystack);
+	const size_t nlen = std::strlen(needle);
+	if (nlen > hlen)
+		return false;
+	for (size_t i = 0; i + nlen <= hlen; ++i) {
+		bool ok = true;
+		for (size_t j = 0; j < nlen; ++j) {
+			if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+			    std::tolower(static_cast<unsigned char>(needle[j]))) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+			return true;
+	}
+	return false;
+}
+
+struct call_meta {
+	tsip_call_direction_t direction{TSIP_CALL_DIR_UNKNOWN};
+	bool ever_established{false};
+	uint64_t started_utc_ms{0};
+	uint64_t connected_utc_ms{0};
+};
 
 void copy_str(char *dst, size_t dst_size, const char *src) {
 	if (!dst || dst_size == 0)
@@ -123,37 +160,78 @@ std::string resolve_default_route_ip(const std::string &server_host_port) {
 }
 
 std::string redact_sensitive_lines(const char *p, size_t len) {
+	if (!p || len == 0)
+		return "";
 	std::string s(p, len);
+	auto find_ci = [](const std::string &haystack, const char *needle, size_t start) -> size_t {
+		const size_t nlen = std::strlen(needle);
+		if (nlen == 0 || start + nlen > haystack.size())
+			return std::string::npos;
+		for (size_t i = start; i + nlen <= haystack.size(); ++i) {
+			bool match = true;
+			for (size_t j = 0; j < nlen; ++j) {
+				if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+				    std::tolower(static_cast<unsigned char>(needle[j]))) {
+					match = false;
+					break;
+				}
+			}
+			if (match)
+				return i;
+		}
+		return std::string::npos;
+	};
 	static const char *const headers[] = {
 		"Authorization:",
 		"Proxy-Authorization:"
 	};
 	for (const char *hdr : headers) {
+		const size_t hlen = std::strlen(hdr);
 		size_t pos = 0;
-		while ((pos = s.find(hdr, pos)) != std::string::npos) {
+		while ((pos = find_ci(s, hdr, pos)) != std::string::npos) {
 			size_t line_end = s.find('\n', pos);
 			if (line_end == std::string::npos) {
-				s.replace(pos + std::strlen(hdr), s.size() - (pos + std::strlen(hdr)), " [REDACTED]");
+				s.replace(pos + hlen, s.size() - (pos + hlen), " [REDACTED]");
 				break;
 			}
-			s.replace(pos + std::strlen(hdr), line_end - (pos + std::strlen(hdr)), " [REDACTED]");
+			s.replace(pos + hlen, line_end - (pos + hlen), " [REDACTED]");
 			pos = line_end + 1;
 		}
 	}
 	static const char *const kvs[] = {
 		"password=",
-		"secret="
+		"secret=",
+		"pass=",
+		"token="
 	};
 	for (const char *kv : kvs) {
 		size_t kvlen = std::strlen(kv);
 		size_t pos = 0;
-		while ((pos = s.find(kv, pos)) != std::string::npos) {
+		while ((pos = find_ci(s, kv, pos)) != std::string::npos) {
 			size_t val_start = pos + kvlen;
 			size_t val_end = s.find_first_of(" \t\r\n;&>\"", val_start);
 			if (val_end == std::string::npos)
 				val_end = s.size();
 			s.replace(val_start, val_end - val_start, "[REDACTED]");
 			pos = val_start + 10;
+		}
+	}
+	/* Redact SDES-SRTP inline key material in SDP a=crypto: lines */
+	size_t cpos = 0;
+	while ((cpos = find_ci(s, "a=crypto:", cpos)) != std::string::npos) {
+		size_t line_end = s.find('\n', cpos);
+		if (line_end == std::string::npos)
+			line_end = s.size();
+		size_t inl = find_ci(s, "inline:", cpos);
+		if (inl != std::string::npos && inl < line_end) {
+			size_t kstart = inl + 7;
+			size_t kend = s.find_first_of(" \t\r\n;|", kstart);
+			if (kend == std::string::npos || kend > line_end)
+				kend = line_end;
+			s.replace(kstart, kend - kstart, "[REDACTED]");
+			cpos = kstart + 10;
+		} else {
+			cpos = line_end + 1;
 		}
 	}
 	return s;
@@ -229,6 +307,8 @@ struct owned_account {
 	std::string display_name;
 	tsip_transport_t transport;
 	int reg_expires;
+	tsip_media_enc_t media_enc;
+	std::string tls_ca_file;
 };
 
 struct owned_blf {
@@ -269,6 +349,7 @@ struct tsip_core {
 	std::vector<bool> had_reg_failure;
 	std::mutex calls_mutex;
 	std::map<uint32_t, struct call *> calls;
+	std::map<uint32_t, call_meta> call_metas;
 	struct tmr dtmf_tmr{};
 	uint32_t dtmf_call_uid{0};
 };
@@ -407,22 +488,36 @@ static void process_cmd(tsip_core *core, const core_cmd &cmd) {
 			if (err == 0 && new_call) {
 				std::lock_guard<std::mutex> lock(core->calls_mutex);
 				core->calls[cmd.call_uid] = new_call;
+				auto &meta = core->call_metas[cmd.call_uid];
+				meta.direction = TSIP_CALL_DIR_OUTBOUND;
+				if (meta.started_utc_ms == 0)
+					meta.started_utc_ms = utc_now_ms();
 			} else {
+				const uint64_t now = utc_now_ms();
 				tsip_event_t ev{};
 				ev.type = TSIP_EVENT_CALL_STATE;
 				ev.data.call.call_uid = cmd.call_uid;
 				ev.data.call.account_id = cmd.account_id;
 				ev.data.call.state = TSIP_CALL_CLOSED;
+				ev.data.call.direction = TSIP_CALL_DIR_OUTBOUND;
+				ev.data.call.disposition = TSIP_CALL_DISP_FAILED;
+				ev.data.call.started_utc_ms = now;
+				ev.data.call.ended_utc_ms = now;
 				std::string msg = "Dial failed (err=" + std::to_string(err) + ")";
 				copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), msg.c_str());
 				emit_event(core, ev);
 			}
 		} else {
+			const uint64_t now = utc_now_ms();
 			tsip_event_t ev{};
 			ev.type = TSIP_EVENT_CALL_STATE;
 			ev.data.call.call_uid = cmd.call_uid;
 			ev.data.call.account_id = cmd.account_id;
 			ev.data.call.state = TSIP_CALL_CLOSED;
+			ev.data.call.direction = TSIP_CALL_DIR_OUTBOUND;
+			ev.data.call.disposition = TSIP_CALL_DISP_FAILED;
+			ev.data.call.started_utc_ms = now;
+			ev.data.call.ended_utc_ms = now;
 			copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), "Dial failed: account unavailable");
 			emit_event(core, ev);
 		}
@@ -439,12 +534,18 @@ static void process_cmd(tsip_core *core, const core_cmd &cmd) {
 
 	case CMD_HANGUP: {
 		struct call *c = nullptr;
+		call_meta meta{};
 		{
 			std::lock_guard<std::mutex> lock(core->calls_mutex);
 			auto it = core->calls.find(cmd.call_uid);
 			if (it != core->calls.end()) {
 				c = it->second;
 				core->calls.erase(it);
+			}
+			auto mit = core->call_metas.find(cmd.call_uid);
+			if (mit != core->call_metas.end()) {
+				meta = mit->second;
+				core->call_metas.erase(mit);
 			}
 		}
 		if (!c) {
@@ -472,12 +573,19 @@ static void process_cmd(tsip_core *core, const core_cmd &cmd) {
 
 		ua_hangup(ua, c, scode, cmd.str_arg.empty() ? nullptr : cmd.str_arg.c_str());
 
+		const uint64_t now = utc_now_ms();
 		tsip_event_t ev{};
 		ev.type = TSIP_EVENT_CALL_STATE;
 		ev.data.call.call_uid = cmd.call_uid;
 		ev.data.call.account_id = acc_id;
 		ev.data.call.state = TSIP_CALL_CLOSED;
 		ev.data.call.sip_code = scode;
+		ev.data.call.direction = meta.direction;
+		ev.data.call.disposition = tsip_core_classify_call_outcome(
+		    meta.direction, meta.ever_established ? 1 : 0, 1, scode, reason.c_str());
+		ev.data.call.started_utc_ms = (meta.started_utc_ms != 0) ? meta.started_utc_ms : now;
+		ev.data.call.connected_utc_ms = meta.connected_utc_ms;
+		ev.data.call.ended_utc_ms = now;
 		copy_str(ev.data.call.peer, sizeof(ev.data.call.peer), peer.c_str());
 		copy_str(ev.data.call.peer_display, sizeof(ev.data.call.peer_display), peer_disp.c_str());
 		copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), reason.c_str());
@@ -864,9 +972,27 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 		}
 		if (call_uid == 0)
 			break;
+		call_meta meta{};
 		if (call != nullptr && ev_type != UA_EVENT_CALL_CLOSED) {
 			std::lock_guard<std::mutex> lock(core->calls_mutex);
 			core->calls[call_uid] = call;
+			auto &m = core->call_metas[call_uid];
+			if (m.direction == TSIP_CALL_DIR_UNKNOWN) {
+				if (ev_type == UA_EVENT_CALL_INCOMING)
+					m.direction = TSIP_CALL_DIR_INBOUND;
+				else if (ev_type == UA_EVENT_CALL_OUTGOING)
+					m.direction = TSIP_CALL_DIR_OUTBOUND;
+			}
+			if (m.started_utc_ms == 0) {
+				m.started_utc_ms = utc_now_ms();
+			}
+			if (ev_type == UA_EVENT_CALL_ESTABLISHED) {
+				m.ever_established = true;
+				if (m.connected_utc_ms == 0) {
+					m.connected_utc_ms = utc_now_ms();
+				}
+			}
+			meta = m;
 		}
 
 		if (ev_type == UA_EVENT_CALL_CLOSED && prm && std::strstr(prm, "Call transfered") != nullptr) {
@@ -878,6 +1004,9 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 		ev.data.call.call_uid = call_uid;
 		ev.data.call.account_id = account_id;
 		ev.data.call.sip_code = call ? call_scode(call) : 0;
+		ev.data.call.direction = meta.direction;
+		ev.data.call.started_utc_ms = meta.started_utc_ms;
+		ev.data.call.connected_utc_ms = meta.connected_utc_ms;
 		copy_str(ev.data.call.peer, sizeof(ev.data.call.peer), call ? call_peeruri(call) : "");
 		copy_str(ev.data.call.peer_display, sizeof(ev.data.call.peer_display), call ? call_peername(call) : "");
 		copy_str(ev.data.call.reason, sizeof(ev.data.call.reason), prm);
@@ -908,22 +1037,39 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 			ev.data.call.state = TSIP_CALL_TRANSFER_OOD;
 			break;
 		case UA_EVENT_CALL_CLOSED:
-		default:
+		default: {
 			ev.data.call.state = TSIP_CALL_CLOSED;
 			if (core->dtmf_call_uid == call_uid) {
 				tmr_cancel(&core->dtmf_tmr);
 				core->dtmf_call_uid = 0;
 			}
+			size_t erased = 0;
 			{
 				std::lock_guard<std::mutex> lock(core->calls_mutex);
-				core->calls.erase(call_uid);
+				erased = core->calls.erase(call_uid);
+				auto mit = core->call_metas.find(call_uid);
+				if (mit != core->call_metas.end()) {
+					meta = mit->second;
+					core->call_metas.erase(mit);
+				}
 			}
+			if (erased == 0) {
+				return;
+			}
+			const uint64_t now = utc_now_ms();
+			ev.data.call.direction = meta.direction;
+			ev.data.call.started_utc_ms = (meta.started_utc_ms != 0) ? meta.started_utc_ms : now;
+			ev.data.call.connected_utc_ms = meta.connected_utc_ms;
+			ev.data.call.ended_utc_ms = now;
+			ev.data.call.disposition = tsip_core_classify_call_outcome(
+			    meta.direction, meta.ever_established ? 1 : 0, 0, ev.data.call.sip_code, prm);
 			{
 				std::string rmLog = "[CALL] Call removed uid=" + std::to_string(call_uid) +
 				                    " (remote/protocol close, reason=" + (prm ? prm : "") + ")";
 				emit_log(core, DBG_INFO, rmLog.c_str());
 			}
 			break;
+		}
 		}
 		emit_event(core, ev);
 		break;
@@ -964,8 +1110,10 @@ static void on_re_signal(int sig) {
 static int build_aor(const owned_account &acc, std::string &out_aor) {
 	if (acc.server.empty() || acc.user.empty())
 		return EINVAL;
-	if (acc.transport == TSIP_TRANSPORT_TLS)
+#if !(defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP)
+	if (acc.transport == TSIP_TRANSPORT_TLS || acc.media_enc != TSIP_MEDIA_ENC_NONE)
 		return ENOTSUP;
+#endif
 
 	out_aor.clear();
 	if (!acc.display_name.empty()) {
@@ -1000,6 +1148,11 @@ static int build_aor(const owned_account &acc, std::string &out_aor) {
 	if (acc.reg_expires >= 0) {
 		out_aor += ";regint=";
 		out_aor += std::to_string(acc.reg_expires);
+	}
+	if (acc.media_enc == TSIP_MEDIA_ENC_SRTP_OPTIONAL) {
+		out_aor += ";mediaenc=srtp";
+	} else if (acc.media_enc == TSIP_MEDIA_ENC_SRTP_MANDATORY) {
+		out_aor += ";mediaenc=srtp-mand";
 	}
 	return 0;
 }
@@ -1047,7 +1200,22 @@ static void worker_main(tsip_core *core) {
 
 	tmr_init(&core->dtmf_tmr);
 
-	err = ua_init(core->user_agent.c_str(), true, true, false, false, false);
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+	cfg->sip.verify_server = true;
+	cfg->sip.use_windows_root_ca_store = true;
+	cfg->sip.cafile[0] = '\0';
+	for (const auto &acc : core->accounts) {
+		if (!acc.tls_ca_file.empty()) {
+			copy_str(cfg->sip.cafile, sizeof(cfg->sip.cafile), acc.tls_ca_file.c_str());
+			break;
+		}
+	}
+	const bool enable_tls = true;
+#else
+	const bool enable_tls = false;
+#endif
+
+	err = ua_init(core->user_agent.c_str(), true, true, enable_tls, false, false);
 	if (err) {
 		print_handler_set(nullptr);
 		dbg_handler_set(nullptr, nullptr);
@@ -1089,7 +1257,7 @@ static void worker_main(tsip_core *core) {
 		std::string aor;
 		int aor_err = build_aor(core->accounts[i], aor);
 		if (aor_err == ENOTSUP) {
-			emit_log(core, DBG_ERR, "TLS transport is not enabled in Milestone 3A (OpenSSL 3.x upgrade pending)");
+			emit_log(core, DBG_ERR, "TLS/SRTP is not enabled in this build (OpenSSL 3.x+ required)");
 			continue;
 		}
 		if (aor_err != 0)
@@ -1165,6 +1333,7 @@ static void worker_main(tsip_core *core) {
 	{
 		std::lock_guard<std::mutex> lock(core->calls_mutex);
 		core->calls.clear();
+		core->call_metas.clear();
 	}
 	core->uas.clear();
 	core->had_reg_failure.clear();
@@ -1236,6 +1405,8 @@ tsip_core_t *tsip_core_create(const tsip_core_config_t *cfg) {
 			dst.display_name = src.display_name ? src.display_name : "";
 			dst.transport = src.transport;
 			dst.reg_expires = src.reg_expires;
+			dst.media_enc = src.media_enc;
+			dst.tls_ca_file = src.tls_ca_file ? src.tls_ca_file : "";
 			core->accounts.push_back(std::move(dst));
 		}
 	}
@@ -1259,6 +1430,14 @@ void tsip_core_destroy(tsip_core_t *core) {
 	if (!core)
 		return;
 	tsip_core_stop(core);
+	for (auto &acc : core->accounts) {
+		if (!acc.password.empty()) {
+			volatile char *p = &acc.password[0];
+			for (size_t i = 0; i < acc.password.size(); ++i)
+				p[i] = '\0';
+			acc.password.clear();
+		}
+	}
 	{
 		std::lock_guard<std::mutex> lock(g_core_mutex);
 		tsip_core *expected = core;
@@ -1456,6 +1635,54 @@ int tsip_core_request_call_diagnostics(tsip_core_t *core, uint32_t call_uid) {
 	cmd.id = CMD_GET_CALL_DIAGNOSTICS;
 	cmd.call_uid = call_uid;
 	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_has_tls_srtp(void) {
+#if defined(TSIP_HAS_TLS_SRTP) && TSIP_HAS_TLS_SRTP
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t dir,
+                                                         int ever_established,
+                                                         int local_hangup,
+                                                         int sip_code,
+                                                         const char *reason) {
+	if (ever_established != 0)
+		return TSIP_CALL_DISP_ANSWERED;
+
+	if (contains_ci(reason, "completed elsewhere") || contains_ci(reason, "answered elsewhere"))
+		return TSIP_CALL_DISP_ANSWERED_ELSEWHERE;
+
+	if (local_hangup != 0) {
+		if (dir == TSIP_CALL_DIR_INBOUND)
+			return TSIP_CALL_DISP_DECLINED;
+		if (dir == TSIP_CALL_DIR_OUTBOUND)
+			return TSIP_CALL_DISP_OUTBOUND_CANCELED;
+		return TSIP_CALL_DISP_UNKNOWN;
+	}
+
+	if (dir == TSIP_CALL_DIR_INBOUND) {
+		if (sip_code == 487 || contains_ci(reason, "cancel") || contains_ci(reason, "terminated"))
+			return TSIP_CALL_DISP_CALLER_CANCELED;
+		if (sip_code == 408 || sip_code == 480 ||
+		    contains_ci(reason, "timeout") || contains_ci(reason, "no answer") || contains_ci(reason, "missed"))
+			return TSIP_CALL_DISP_MISSED;
+		if (sip_code >= 400)
+			return TSIP_CALL_DISP_FAILED;
+		return TSIP_CALL_DISP_UNKNOWN;
+	}
+
+	if (dir == TSIP_CALL_DIR_OUTBOUND) {
+		if (sip_code >= 400 || contains_ci(reason, "failed") || contains_ci(reason, "timeout") ||
+		    contains_ci(reason, "rejected") || contains_ci(reason, "busy") || contains_ci(reason, "error"))
+			return TSIP_CALL_DISP_FAILED;
+		return TSIP_CALL_DISP_UNKNOWN;
+	}
+
+	return TSIP_CALL_DISP_UNKNOWN;
 }
 
 } // extern "C"
