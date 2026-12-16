@@ -19,3 +19,4 @@ tsip_winui/*.user
 packages/
 .vs/
 x64/
+dist/

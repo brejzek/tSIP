@@ -21,7 +21,7 @@ public:
 	WindowsNotificationManager &operator=(const WindowsNotificationManager &) = delete;
 
 	void Initialize(winrt::Microsoft::UI::Dispatching::DispatcherQueue dq,
-	                std::function<void()> on_activate,
+	                std::function<void(const std::string &action)> on_activate,
 	                std::function<void(const std::string &)> on_log);
 	void Shutdown();
 
@@ -35,6 +35,7 @@ public:
 	                      bool app_is_foreground);
 	void DismissIncomingCall(uint32_t call_uid);
 	void DismissAllIncomingCalls();
+	bool ShowVoicemailNotification(int new_count, int old_count, const std::string &mailbox_label);
 	bool ShowTestNotification(std::string &out_status);
 
 private:
@@ -42,7 +43,7 @@ private:
 	static std::string SettingToString(int setting_val);
 
 	winrt::Microsoft::UI::Dispatching::DispatcherQueue m_dq{nullptr};
-	std::function<void()> m_on_activate;
+	std::function<void(const std::string &action)> m_on_activate;
 	std::function<void(const std::string &)> m_on_log;
 	std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
 

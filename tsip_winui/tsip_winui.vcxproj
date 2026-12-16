@@ -91,18 +91,23 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <Manifest Include="app.manifest" />
+    <ResourceCompile Include="tsip_winui.rc" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
+    <ClInclude Include="resource.h" />
     <ClInclude Include="BlfConfigHelper.h" />
     <ClInclude Include="BlfSidecarModel.h" />
+    <ClInclude Include="CompanyDirectoryModel.h" />
     <ClInclude Include="ConfigExportImport.h" />
     <ClInclude Include="ContactMatching.h" />
+    <ClInclude Include="DialerDtmfLogic.h" />
     <ClInclude Include="PhonebookModel.h" />
     <ClInclude Include="CallHistoryModel.h" />
     <ClInclude Include="SipCoreController.h" />
     <ClInclude Include="WindowsAudioManager.h" />
     <ClInclude Include="WindowsCredentialStore.h" />
+    <ClInclude Include="WindowsTrayManager.h" />
     <ClInclude Include="LogRedactor.h" />
     <ClInclude Include="AudioRecoveryHelper.h" />
     <ClInclude Include="ReconnectPolicy.h" />
@@ -150,6 +155,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="WindowsNotificationManager.cpp" />
+    <ClCompile Include="WindowsTrayManager.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.CppWinRT" Version="2.0.240405.15" />
@@ -159,6 +167,7 @@
   <Target Name="CopyOpenSSLRuntimeDlls" AfterTargets="Build">
     <Copy SourceFiles="C:\Program Files\OpenSSL-Win64\bin\libssl-4-x64.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('C:\Program Files\OpenSSL-Win64\bin\libssl-4-x64.dll')" />
     <Copy SourceFiles="C:\Program Files\OpenSSL-Win64\bin\libcrypto-4-x64.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('C:\Program Files\OpenSSL-Win64\bin\libcrypto-4-x64.dll')" />
+    <Copy SourceFiles="$(ProjectDir)Assets\cws_logo.ico;$(ProjectDir)Assets\cws_logo_32.png" DestinationFolder="$(OutDir)Assets" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="AddProcessedXamlFilesToCopyLocal" />
   <Target Name="_RunXamlBeforeClCompile" BeforeTargets="ClCompile" DependsOnTargets="ResolveReferences;MarkupCompilePass1;MarkupCompilePass2">

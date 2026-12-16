@@ -3,6 +3,7 @@
  */
 #include <string.h>
 #include <stdlib.h>
+#include <atomic>
 #include <re.h>
 #include <rem.h>
 #include <baresip.h>
@@ -36,6 +37,22 @@ struct auplay_st {
 	volatile int init_err;
 };
 
+
+static std::atomic<int> g_wasapi_play_volume{100};
+
+extern "C" void wasapi_set_play_volume(int percent)
+{
+	if (percent < 0)
+		percent = 0;
+	else if (percent > 100)
+		percent = 100;
+	g_wasapi_play_volume.store(percent, std::memory_order_relaxed);
+}
+
+extern "C" int wasapi_get_play_volume(void)
+{
+	return g_wasapi_play_volume.load(std::memory_order_relaxed);
+}
 
 /** WASAPI objects of one opened device; reopened if device fails */
 struct play_stream {
@@ -201,6 +218,22 @@ static int stream_poll(struct auplay_st *st, struct play_stream *s)
 		uint8_t *dst = s->staging + s->staging_frames * ba;
 
 		st->wh(s->pcm, frame_frames * s->want.block_align, st->arg);
+
+		const int vol = g_wasapi_play_volume.load(std::memory_order_relaxed);
+		if (vol <= 0) {
+			memset(s->pcm, 0, frame_frames * s->want.block_align);
+		} else if (vol < 100) {
+			int16_t *samples = reinterpret_cast<int16_t *>(s->pcm);
+			const size_t sample_count = (frame_frames * s->want.block_align) / sizeof(int16_t);
+			for (size_t i = 0; i < sample_count; ++i) {
+				int32_t scaled = (static_cast<int32_t>(samples[i]) * vol) / 100;
+				if (scaled > 32767)
+					scaled = 32767;
+				else if (scaled < -32768)
+					scaled = -32768;
+				samples[i] = static_cast<int16_t>(scaled);
+			}
+		}
 
 		if (s->converted) {
 			s->staging_frames += wasapi_conv_process(s->conv, s->pcm, frame_frames, dst);

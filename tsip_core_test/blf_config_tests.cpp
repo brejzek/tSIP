@@ -394,6 +394,47 @@ int main() {
 		CHECK(parsedDefault.ok && parsedDefault.sidecar.density == tsip_winui_cfg::BlfDensity::Standard);
 	}
 
+	// 12. v0.5.0 Mixed BLF + Speed Dial keys, subscription exclusion, and full config round-trip
+	{
+		tsip_winui_cfg::BlfSidecarLayout mixed;
+		std::string err;
+		CHECK(tsip_winui_cfg::SetKeyAt(mixed, 0, 0, "105", "Chris", tsip_winui_cfg::BlfClickAction::Default, err,
+		                               tsip_winui_cfg::SidecarKeyType::Blf));
+		CHECK(tsip_winui_cfg::SetKeyAt(mixed, 0, 1, "*97", "Voicemail", tsip_winui_cfg::BlfClickAction::DialOnly, err,
+		                               tsip_winui_cfg::SidecarKeyType::SpeedDial, "Check messages"));
+		CHECK(tsip_winui_cfg::SetKeyAt(mixed, 1, 0, "+16305550199", "Main Office", tsip_winui_cfg::BlfClickAction::DialOnly, err,
+		                               tsip_winui_cfg::SidecarKeyType::SpeedDial, "Reception"));
+
+		auto subs = tsip_winui_cfg::BuildUniqueSubscriptions(mixed);
+		CHECK(subs.size() == 1 && subs[0] == "105"); // Speed Dial keys must NEVER create SIP SUBSCRIBE
+
+		tsip_winui_cfg::FullExportConfig fcfg;
+		fcfg.account.server = "pbx.cws.local";
+		fcfg.account.user = "104";
+		fcfg.account.voicemail_dial = "*98";
+		fcfg.account.mwi_enabled = true;
+		fcfg.account.mwi_mailbox = "104";
+		fcfg.account.mwi_notify_enabled = false;
+		fcfg.sounds.call_volume = 65;
+		fcfg.sidecar = mixed;
+		const std::string fullJson = tsip_winui_cfg::ExportFullConfigJson(fcfg);
+		CHECK(fullJson.find("password") == std::string::npos);
+		CHECK(fullJson.find("mic_id") == std::string::npos);
+		CHECK(fullJson.find("speaker_id") == std::string::npos);
+
+		auto parsed = tsip_winui_cfg::ParseAndValidateFullConfigImport(fullJson);
+		CHECK(parsed.ok);
+		CHECK(parsed.account.voicemail_dial == "*98");
+		CHECK(parsed.account.mwi_enabled == true);
+		CHECK(parsed.account.mwi_mailbox == "104");
+		CHECK(parsed.account.mwi_notify_enabled == false);
+		CHECK(parsed.sounds.call_volume == 65);
+		CHECK(parsed.unique_subscription_count == 1);
+		CHECK(parsed.sidecar.keys.size() == 3);
+		const auto *sdKey = tsip_winui_cfg::FindKeyAt(parsed.sidecar, 0, 1);
+		CHECK(sdKey && sdKey->key_type == tsip_winui_cfg::SidecarKeyType::SpeedDial && sdKey->description == "Check messages");
+	}
+
 	std::printf("ALL BLF CONFIG & SIDECAR TESTS PASSED\n");
 	return 0;
 }

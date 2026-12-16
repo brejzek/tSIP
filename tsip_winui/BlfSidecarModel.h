@@ -29,6 +29,39 @@ enum class BlfDensity {
 	Large = 2
 };
 
+enum class SidecarKeyType {
+	Blf = 0,
+	SpeedDial = 1
+};
+
+inline std::string SidecarKeyTypeToString(SidecarKeyType t) {
+	return (t == SidecarKeyType::SpeedDial) ? "speed_dial" : "blf";
+}
+
+inline bool ParseSidecarKeyType(const std::string &s, SidecarKeyType &out) {
+	const std::string low = ToLowerAscii(TrimAscii(s));
+	if (low == "blf") {
+		out = SidecarKeyType::Blf;
+		return true;
+	}
+	if (low == "speed_dial" || low == "speeddial" || low == "speed-dial") {
+		out = SidecarKeyType::SpeedDial;
+		return true;
+	}
+	return false;
+}
+
+inline bool IsValidSpeedDialTarget(const std::string &raw) {
+	const std::string t = TrimAscii(raw);
+	if (t.empty() || t.size() > 128)
+		return false;
+	for (unsigned char ch : t) {
+		if (ch < 0x21 || ch > 0x7E)
+			return false;
+	}
+	return true;
+}
+
 inline int SidecarRowHeightPx(BlfDensity d) {
 	switch (d) {
 	case BlfDensity::Compact: return 44;
@@ -72,6 +105,8 @@ struct BlfSidecarKey {
 	int row{0};
 	int col{0}; // 0 = People, 1 = Parking
 	BlfClickAction click_action{BlfClickAction::Default};
+	SidecarKeyType key_type{SidecarKeyType::Blf};
+	std::string description;
 };
 
 struct BlfSidecarLayout {
@@ -79,7 +114,7 @@ struct BlfSidecarLayout {
 	static constexpr int kMaxRows = 50;
 	static constexpr int kDefaultRows = 5;
 
-	int schema_version{3};
+	int schema_version{4};
 	int row_count{kDefaultRows};
 	BlfDensity density{BlfDensity::Standard};
 	std::string people_heading{"PEOPLE"};
@@ -189,31 +224,45 @@ inline bool SetKeyAt(BlfSidecarLayout &layout,
                      const std::string &raw_ext,
                      const std::string &raw_name,
                      BlfClickAction action,
-                     std::string &out_error) {
+                     std::string &out_error,
+                     SidecarKeyType key_type = SidecarKeyType::Blf,
+                     const std::string &raw_description = "") {
 	if (!IsValidSlot(layout, row, col)) {
 		out_error = "Invalid sidecar slot position.";
 		return false;
 	}
 
 	const std::string ext = TrimAscii(raw_ext);
-	if (!IsValidBlfExtension(ext)) {
-		out_error = ext.empty()
-		                ? "Extension cannot be empty."
-		                : ("Invalid BLF extension: '" + ext + "'.");
-		return false;
+	if (key_type == SidecarKeyType::SpeedDial) {
+		if (!IsValidSpeedDialTarget(ext)) {
+			out_error = ext.empty()
+			                ? "Number or SIP URI cannot be empty."
+			                : ("Invalid Speed Dial target: '" + ext + "'.");
+			return false;
+		}
+	} else {
+		if (!IsValidBlfExtension(ext)) {
+			out_error = ext.empty()
+			                ? "Extension cannot be empty."
+			                : ("Invalid BLF extension: '" + ext + "'.");
+			return false;
+		}
 	}
 
 	std::string name = TrimAscii(raw_name);
 	if (name.empty()) {
-		name = "Ext " + ext;
+		name = (key_type == SidecarKeyType::SpeedDial) ? ext : ("Ext " + ext);
 	}
+	const std::string desc = TrimAscii(raw_description);
 
 	if (BlfSidecarKey *existing = FindKeyAt(layout, row, col)) {
 		existing->extension = ext;
 		existing->display_name = name;
+		existing->description = desc;
+		existing->key_type = key_type;
 		existing->col = col;
 		existing->group = ColToGroup(col);
-		existing->click_action = action;
+		existing->click_action = (key_type == SidecarKeyType::SpeedDial) ? BlfClickAction::DialOnly : action;
 		if (existing->id.empty()) {
 			existing->id = AllocateKeyId(layout);
 		}
@@ -224,10 +273,12 @@ inline bool SetKeyAt(BlfSidecarLayout &layout,
 	key.id = AllocateKeyId(layout);
 	key.extension = ext;
 	key.display_name = name;
+	key.description = desc;
+	key.key_type = key_type;
 	key.row = row;
 	key.col = col;
 	key.group = ColToGroup(col);
-	key.click_action = action;
+	key.click_action = (key_type == SidecarKeyType::SpeedDial) ? BlfClickAction::DialOnly : action;
 	layout.keys.push_back(std::move(key));
 	return true;
 }
@@ -299,7 +350,7 @@ inline bool FindFirstFreeSlot(const BlfSidecarLayout &layout, int preferred_col,
 
 inline SidecarRepairReport ValidateAndRepairLayout(BlfSidecarLayout &layout) {
 	SidecarRepairReport report;
-	layout.schema_version = 3;
+	layout.schema_version = 4;
 
 	if (layout.row_count < BlfSidecarLayout::kMinRows) {
 		layout.row_count = BlfSidecarLayout::kMinRows;
@@ -318,12 +369,16 @@ inline SidecarRepairReport ValidateAndRepairLayout(BlfSidecarLayout &layout) {
 	for (auto k : layout.keys) {
 		k.extension = TrimAscii(k.extension);
 		k.display_name = TrimAscii(k.display_name);
-		if (!IsValidBlfExtension(k.extension)) {
+		k.description = TrimAscii(k.description);
+		const bool ok = (k.key_type == SidecarKeyType::SpeedDial)
+		                    ? IsValidSpeedDialTarget(k.extension)
+		                    : IsValidBlfExtension(k.extension);
+		if (!ok) {
 			++report.dropped_invalid;
 			continue;
 		}
 		if (k.display_name.empty()) {
-			k.display_name = "Ext " + k.extension;
+			k.display_name = (k.key_type == SidecarKeyType::SpeedDial) ? k.extension : ("Ext " + k.extension);
 		}
 		k.col = (k.col == 1) ? 1 : 0;
 		k.group = ColToGroup(k.col);
@@ -428,7 +483,9 @@ inline std::vector<std::pair<std::string, std::string>> BuildUniqueSubscriptionE
 	std::vector<const BlfSidecarKey *> ordered;
 	ordered.reserve(layout.keys.size());
 	for (const auto &k : layout.keys) {
-		ordered.push_back(&k);
+		if (k.key_type == SidecarKeyType::Blf) {
+			ordered.push_back(&k);
+		}
 	}
 	std::sort(ordered.begin(), ordered.end(), [](const BlfSidecarKey *a, const BlfSidecarKey *b) {
 		if (a->col != b->col)
@@ -462,12 +519,16 @@ inline std::vector<std::string> BuildUniqueSubscriptions(const BlfSidecarLayout 
 inline bool SubscriptionSetChanged(const BlfSidecarLayout &a, const BlfSidecarLayout &b) {
 	std::set<std::string> sa;
 	for (const auto &k : a.keys) {
+		if (k.key_type != SidecarKeyType::Blf)
+			continue;
 		std::string norm = ToLowerAscii(TrimAscii(k.extension));
 		if (!norm.empty())
 			sa.insert(std::move(norm));
 	}
 	std::set<std::string> sb;
 	for (const auto &k : b.keys) {
+		if (k.key_type != SidecarKeyType::Blf)
+			continue;
 		std::string norm = ToLowerAscii(TrimAscii(k.extension));
 		if (!norm.empty())
 			sb.insert(std::move(norm));
@@ -481,7 +542,7 @@ inline std::vector<std::string> FindKeyIdsForExtension(const BlfSidecarLayout &l
 	if (norm.empty())
 		return ids;
 	for (const auto &k : layout.keys) {
-		if (ToLowerAscii(TrimAscii(k.extension)) == norm) {
+		if (k.key_type == SidecarKeyType::Blf && ToLowerAscii(TrimAscii(k.extension)) == norm) {
 			ids.push_back(k.id);
 		}
 	}

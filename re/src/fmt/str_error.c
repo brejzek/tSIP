@@ -27,6 +27,22 @@ const char *str_error(int errnum, char *buf, size_t sz)
 		return NULL;
 
 	buf[0] = '\0';
+
+	switch (errnum) {
+	case E_SIP_SESSION_CLOSED_BYE:
+		return "End of call (BYE received)";
+	case E_SIP_SESSION_CLOSED_CANCEL:
+		return "End of call (CANCEL received)";
+	case E_AUDIO_SOURCE_FILE_FOPEN_ERROR:
+		return "Failed to open audio source file";
+	case E_AUDIO_SOURCE_DEV_OPEN_ERROR:
+		return "Failed to open audio source device";
+	case E_AUDIO_OUTPUT_DEV_OPEN_ERROR:
+		return "Failed to open audio output device";
+	default:
+		break;
+	}
+
 #ifdef HAVE_STRERROR_R
 
 #ifdef __GLIBC__

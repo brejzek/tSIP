@@ -2,6 +2,7 @@
 #include "CallHistoryModel.h"
 #include "ContactMatching.h"
 #include "PhonebookModel.h"
+#include "CompanyDirectoryModel.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -235,12 +236,108 @@ static void test_phonebook_to_blf_slot_rules() {
 	std::cout << "[PASS] Phonebook-to-BLF slot placement and subscription delta detection\n";
 }
 
+static void test_company_directory_csv_cache_fallback_and_matching() {
+	namespace fs = std::filesystem;
+	fs::path dir = fs::temp_directory_path() / "tsip_company_dir_test";
+	std::error_code ec;
+	fs::remove_all(dir, ec);
+	fs::create_directories(dir, ec);
+
+	fs::path csvPath = dir / "company_phonebook.csv";
+	fs::path cachePath = dir / "company_contacts_cache.json";
+
+	{
+		std::ofstream ofs(csvPath, std::ios::binary);
+		ofs << "\xEF\xBB\xBF"
+		    << "Display Name,Company,Department,Email,Extension,Work,Mobile\n"
+		    << "\"Alice Smith, CPA\",CWS,Accounting,alice@cws.local,201,630-555-0201,\n"
+		    << "Bob Jones,CWS,Support,bob@cws.local,202,,630-555-0202\n";
+	}
+
+	tsip_winui_dir::CompanyDirectoryStore coStore;
+	assert(coStore.Refresh(csvPath.string(), cachePath));
+	assert(coStore.Status().loaded_from_live);
+	assert(!coStore.Status().skipped_unchanged);
+	assert(coStore.Status().sync_state == tsip_winui_dir::CompanyDirectorySyncState::Current);
+	assert(coStore.Contacts().size() == 2);
+	assert(coStore.Search("Accounting").size() == 1);
+
+	// 1. Metadata unchanged -> skips SMB read/parse
+	assert(coStore.Refresh(csvPath.string(), cachePath));
+	assert(coStore.Status().skipped_unchanged);
+	assert(coStore.Status().sync_state == tsip_winui_dir::CompanyDirectorySyncState::Current);
+
+	// 2. Touched mtime with identical content -> SHA-256 match skips replacement
+	{
+		std::ofstream ofs(csvPath, std::ios::binary | std::ios::trunc);
+		ofs << "\xEF\xBB\xBF"
+		    << "Display Name,Company,Department,Email,Extension,Work,Mobile\n"
+		    << "\"Alice Smith, CPA\",CWS,Accounting,alice@cws.local,201,630-555-0201,\n"
+		    << "Bob Jones,CWS,Support,bob@cws.local,202,,630-555-0202\n";
+	}
+	assert(coStore.Refresh(csvPath.string(), cachePath, true));
+	// Force reparse reloads cleanly; now write same content with newer mtime and normal refresh
+	auto curFt = std::filesystem::last_write_time(csvPath);
+	std::filesystem::last_write_time(csvPath, curFt + std::chrono::seconds(2));
+	assert(coStore.Refresh(csvPath.string(), cachePath));
+	assert(coStore.Status().skipped_unchanged);
+
+	// 3. Invalid / partially written CSV -> InvalidSource, retains previous 2 valid contacts
+	{
+		std::ofstream ofs(csvPath, std::ios::binary | std::ios::trunc);
+		ofs << "Display Name,Extension\n"
+		    << "PartialRowWithoutNumber,\n";
+	}
+	std::filesystem::last_write_time(csvPath, curFt + std::chrono::seconds(4));
+	assert(!coStore.Refresh(csvPath.string(), cachePath));
+	assert(coStore.Status().sync_state == tsip_winui_dir::CompanyDirectorySyncState::InvalidSource);
+	assert(coStore.Contacts().size() == 2);
+
+	// 4. Modified valid CSV -> reloads 3 contacts
+	{
+		std::ofstream ofs(csvPath, std::ios::binary | std::ios::trunc);
+		ofs << "Display Name,Company,Department,Email,Extension,Work,Mobile\n"
+		    << "Alice Smith,CWS,Accounting,alice@cws.local,201,630-555-0201,\n"
+		    << "Bob Jones,CWS,Support,bob@cws.local,202,,630-555-0202\n"
+		    << "Carol White,CWS,Sales,carol@cws.local,203,,\n";
+	}
+	std::filesystem::last_write_time(csvPath, curFt + std::chrono::seconds(6));
+	assert(coStore.Refresh(csvPath.string(), cachePath));
+	assert(!coStore.Status().skipped_unchanged);
+	assert(coStore.Contacts().size() == 3);
+
+	// 5. Simulate disconnected share by removing CSV; cache must preserve last-known-good contacts
+	fs::remove(csvPath, ec);
+	tsip_winui_dir::CompanyDirectoryStore offlineStore;
+	assert(!offlineStore.Refresh(csvPath.string(), cachePath));
+	assert(!offlineStore.Status().loaded_from_live);
+	assert(offlineStore.Status().loaded_from_cache);
+	assert(offlineStore.Status().sync_state == tsip_winui_dir::CompanyDirectorySyncState::Offline);
+	assert(offlineStore.Contacts().size() == 3);
+
+	// Combined matching: Personal takes precedence, falls back to Company
+	tsip_winui_dir::PhonebookStore personal;
+	tsip_winui_dir::PhonebookContact pc;
+	pc.display_name = "Personal Friend";
+	pc.numbers.push_back({"Mobile", "6305559999", false});
+	personal.Add(pc);
+
+	auto mPersonal = tsip_winui_dir::FindBestContactMatchCombined("6305559999", personal.Contacts(), offlineStore.Contacts());
+	assert(mPersonal.display_name == "Personal Friend");
+	auto mCompany = tsip_winui_dir::FindBestContactMatchCombined("sip:202@pbx.local", personal.Contacts(), offlineStore.Contacts());
+	assert(mCompany.display_name == "Bob Jones");
+
+	fs::remove_all(dir, ec);
+	std::cout << "[PASS] CompanyDirectoryStore CSV, cache fallback, and combined matching\n";
+}
+
 int main() {
 	test_phonebook_crud_persistence_and_corruption_recovery();
 	test_csv_rfc4180_and_duplicate_policies();
 	test_contact_matching_and_ambiguity();
 	test_call_history_persistence_dedup_retention_and_live_lookup();
 	test_phonebook_to_blf_slot_rules();
+	test_company_directory_csv_cache_fallback_and_matching();
 	std::cout << "ALL MILESTONE 4A+4B PHONEBOOK & HISTORY TESTS PASSED\n";
 	return 0;
 }

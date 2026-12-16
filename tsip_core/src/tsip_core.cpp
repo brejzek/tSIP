@@ -34,6 +34,9 @@ extern "C" {
 #include "dialog_info.h"
 #include "presence.h"
 extern const struct mod_export *mod_table[];
+#ifdef _WIN32
+void wasapi_set_play_volume(int percent);
+#endif
 }
 
 #include <atomic>
@@ -81,6 +84,7 @@ bool contains_ci(const char *haystack, const char *needle) {
 
 struct call_meta {
 	tsip_call_direction_t direction{TSIP_CALL_DIR_UNKNOWN};
+	bool was_offered{false};
 	bool ever_established{false};
 	uint64_t started_utc_ms{0};
 	uint64_t connected_utc_ms{0};
@@ -283,7 +287,9 @@ enum cmd_id {
 	CMD_MUTE = 13,
 	CMD_SET_AUDIO_DEVICES = 14,
 	CMD_SET_SIP_TRACE = 15,
-	CMD_GET_CALL_DIAGNOSTICS = 16
+	CMD_GET_CALL_DIAGNOSTICS = 16,
+	CMD_SET_MWI_CONFIG = 17,
+	CMD_SET_SPEAKER_VOLUME = 18
 };
 
 struct core_cmd {
@@ -347,6 +353,11 @@ struct tsip_core {
 	int current_alloc_account_id{-1};
 	std::vector<struct ua *> uas;
 	std::vector<bool> had_reg_failure;
+	std::vector<bool> mwi_enabled;
+	std::vector<std::string> mwi_mailbox;
+	std::vector<bool> mwi_unsupported;
+	std::vector<struct sipsub *> mwi_subs;
+	std::atomic<int> speaker_volume{100};
 	std::mutex calls_mutex;
 	std::map<uint32_t, struct call *> calls;
 	std::map<uint32_t, call_meta> call_metas;
@@ -581,8 +592,8 @@ static void process_cmd(tsip_core *core, const core_cmd &cmd) {
 		ev.data.call.state = TSIP_CALL_CLOSED;
 		ev.data.call.sip_code = scode;
 		ev.data.call.direction = meta.direction;
-		ev.data.call.disposition = tsip_core_classify_call_outcome(
-		    meta.direction, meta.ever_established ? 1 : 0, 1, scode, reason.c_str());
+		ev.data.call.disposition = tsip_core_classify_call_outcome_v2(
+		    meta.direction, meta.was_offered ? 1 : 0, meta.ever_established ? 1 : 0, 1, scode, reason.c_str());
 		ev.data.call.started_utc_ms = (meta.started_utc_ms != 0) ? meta.started_utc_ms : now;
 		ev.data.call.connected_utc_ms = meta.connected_utc_ms;
 		ev.data.call.ended_utc_ms = now;
@@ -756,6 +767,183 @@ static void process_cmd(tsip_core *core, const core_cmd &cmd) {
 		emit_event(core, ev);
 		break;
 	}
+
+	case CMD_SET_MWI_CONFIG: {
+		const int acc_id = cmd.account_id;
+		if (acc_id >= 0 && static_cast<size_t>(acc_id) < core->uas.size()) {
+			core->mwi_enabled[acc_id] = (cmd.int_arg != 0);
+			core->mwi_mailbox[acc_id] = cmd.str_arg;
+			core->mwi_unsupported[acc_id] = false;
+			if (core->mwi_subs[acc_id]) {
+				core->mwi_subs[acc_id] = static_cast<struct sipsub *>(mem_deref(core->mwi_subs[acc_id]));
+			}
+			if (core->mwi_enabled[acc_id] && core->uas[acc_id] && ua_isregistered(core->uas[acc_id])) {
+				// Will be subscribed via mwi_subscribe_account below
+				extern void tsip_mwi_subscribe_account(tsip_core *c, int id);
+				tsip_mwi_subscribe_account(core, acc_id);
+			}
+		}
+		break;
+	}
+
+	case CMD_SET_SPEAKER_VOLUME: {
+		int vol = cmd.int_arg;
+		if (vol < 0) vol = 0;
+		if (vol > 100) vol = 100;
+		core->speaker_volume.store(vol, std::memory_order_relaxed);
+#ifdef _WIN32
+		wasapi_set_play_volume(vol);
+#endif
+		break;
+	}
+	}
+}
+
+struct mwi_sub_ctx {
+	tsip_core *core;
+	int account_id;
+};
+
+static void emit_mwi_info(tsip_core *core, int account_id, const tsip_mwi_info_t &info) {
+	tsip_event_t ev{};
+	ev.type = TSIP_EVENT_MWI_STATE;
+	ev.data.mwi.account_id = account_id;
+	ev.data.mwi.supported = info.supported;
+	ev.data.mwi.messages_waiting = info.messages_waiting;
+	ev.data.mwi.voice_new = info.voice_new;
+	ev.data.mwi.voice_old = info.voice_old;
+	ev.data.mwi.voice_urgent_new = info.voice_urgent_new;
+	ev.data.mwi.voice_urgent_old = info.voice_urgent_old;
+	copy_str(ev.data.mwi.account_uri, sizeof(ev.data.mwi.account_uri), info.account_uri);
+	copy_str(ev.data.mwi.status_text, sizeof(ev.data.mwi.status_text), info.status_text);
+	emit_event(core, ev);
+}
+
+static void handle_mwi_notify_msg(tsip_core *core, int account_id, const struct sip_msg *msg) {
+	if (!core || !msg)
+		return;
+	const char *body = nullptr;
+	size_t len = 0;
+	if (msg->mb && mbuf_get_left(msg->mb) > 0) {
+		body = reinterpret_cast<const char *>(mbuf_buf(msg->mb));
+		len = mbuf_get_left(msg->mb);
+	}
+	tsip_mwi_info_t info{};
+	if (tsip_core_parse_mwi_body(body, len, &info) == 0) {
+		info.account_id = account_id;
+		emit_mwi_info(core, account_id, info);
+	} else {
+		tsip_mwi_info_t unsupported{};
+		unsupported.account_id = account_id;
+		unsupported.supported = 0;
+		copy_str(unsupported.status_text, sizeof(unsupported.status_text), "Malformed or empty MWI NOTIFY body");
+		emit_mwi_info(core, account_id, unsupported);
+	}
+}
+
+extern "C" {
+
+static int mwi_auth_handler(char **username, char **password, const char *realm, void *arg) {
+	struct account *acc = static_cast<struct account *>(arg);
+	return account_auth(acc, username, password, realm);
+}
+
+static void mwi_notify_handler(struct sip *sip, const struct sip_msg *msg, bool termconf, void *arg) {
+	(void)termconf;
+	mwi_sub_ctx *ctx = static_cast<mwi_sub_ctx *>(arg);
+	if (ctx && ctx->core) {
+		handle_mwi_notify_msg(ctx->core, ctx->account_id, msg);
+	}
+	(void)sip_treply(nullptr, sip, msg, 200, "OK");
+}
+
+static void mwi_close_handler(int err, const struct sip_msg *msg,
+                              const struct sipevent_substate *substate, void *arg) {
+	(void)substate;
+	mwi_sub_ctx *ctx = static_cast<mwi_sub_ctx *>(arg);
+	if (!ctx)
+		return;
+	tsip_core *core = ctx->core;
+	int acc_id = ctx->account_id;
+	if (core && acc_id >= 0 && static_cast<size_t>(acc_id) < core->mwi_subs.size()) {
+		core->mwi_subs[acc_id] = nullptr;
+		int scode = (!err && msg) ? static_cast<int>(msg->scode) : 0;
+		if (scode == 405 || scode == 489 || scode == 501 || scode == 403 || scode == 404) {
+			core->mwi_unsupported[acc_id] = true;
+			tsip_mwi_info_t info{};
+			info.account_id = acc_id;
+			info.supported = 0;
+			std::snprintf(info.status_text, sizeof(info.status_text),
+			              "MWI unsupported or rejected by PBX (SIP %d)", scode);
+			emit_mwi_info(core, acc_id, info);
+		}
+	}
+	delete ctx;
+}
+
+static int mwi_unsolicited_handler(struct sipevent_sock *sock, const struct sip_msg *msg) {
+	(void)sock;
+	tsip_core *core = g_active_core.load(std::memory_order_acquire);
+	if (core && msg) {
+		int acc_id = 0;
+		for (size_t i = 0; i < core->accounts.size(); ++i) {
+			if (!core->accounts[i].user.empty() && msg->to.uri.user.l > 0) {
+				if (core->accounts[i].user.size() == msg->to.uri.user.l &&
+				    std::strncmp(core->accounts[i].user.c_str(), msg->to.uri.user.p, msg->to.uri.user.l) == 0) {
+					acc_id = static_cast<int>(i);
+					break;
+				}
+			}
+		}
+		handle_mwi_notify_msg(core, acc_id, msg);
+	}
+	(void)sip_treply(nullptr, uag_sip(), msg, 200, "OK");
+	return 0;
+}
+
+} // extern "C"
+
+void tsip_mwi_subscribe_account(tsip_core *core, int acc_id) {
+	if (!core || acc_id < 0 || static_cast<size_t>(acc_id) >= core->uas.size())
+		return;
+	if (!core->mwi_enabled[acc_id] || core->mwi_unsupported[acc_id])
+		return;
+	struct ua *ua = core->uas[acc_id];
+	if (!ua)
+		return;
+	if (core->mwi_subs[acc_id]) {
+		core->mwi_subs[acc_id] = static_cast<struct sipsub *>(mem_deref(core->mwi_subs[acc_id]));
+	}
+	const char *target = ua_aor(ua);
+	std::string target_buf;
+	if (!core->mwi_mailbox[acc_id].empty()) {
+		const std::string &mb = core->mwi_mailbox[acc_id];
+		if (mb.find("sip:") == 0 || mb.find("sips:") == 0) {
+			target_buf = mb;
+		} else {
+			target_buf = "sip:" + mb + "@" + core->accounts[acc_id].server +
+			             ";transport=" + transport_str(core->accounts[acc_id].transport);
+		}
+		target = target_buf.c_str();
+	}
+	const char *routev[1];
+	routev[0] = ua_outbound(ua);
+	mwi_sub_ctx *ctx = new mwi_sub_ctx{core, acc_id};
+	int err = sipevent_subscribe(&core->mwi_subs[acc_id], uag_sipevent_sock(),
+	                             target, nullptr, ua_aor(ua), "message-summary",
+	                             nullptr, nullptr, 600, ua_cuser(ua),
+	                             routev, routev[0] ? 1 : 0,
+	                             mwi_auth_handler, ua_prm(ua), true, nullptr,
+	                             mwi_notify_handler, mwi_close_handler, ctx,
+	                             "Accept: application/simple-message-summary\r\n");
+	if (err) {
+		delete ctx;
+		core->mwi_subs[acc_id] = nullptr;
+		tsip_mwi_info_t info{};
+		info.account_id = acc_id;
+		info.supported = 0;
+		std::snprintf(info.status_text, sizeof(info.status_text), "MWI subscribe error (%d)", err);
+		emit_mwi_info(core, acc_id, info);
 	}
 }
 
@@ -916,10 +1104,18 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 		if (account_id >= 0 && static_cast<size_t>(account_id) < core->had_reg_failure.size()) {
 			if (ev_type == UA_EVENT_REGISTER_FAIL) {
 				core->had_reg_failure[account_id] = true;
-			} else if (ev_type == UA_EVENT_REGISTER_OK && core->had_reg_failure[account_id]) {
-				core->had_reg_failure[account_id] = false;
-				emit_log(core, DBG_INFO, "[BLF] Resubscribing contacts (registration recovered)");
-				dialog_info_subscriber_resubscribe();
+			} else if (ev_type == UA_EVENT_REGISTER_OK) {
+				const bool recovered = core->had_reg_failure[account_id];
+				if (recovered) {
+					core->had_reg_failure[account_id] = false;
+					emit_log(core, DBG_INFO, "[BLF] Resubscribing contacts (registration recovered)");
+					dialog_info_subscriber_resubscribe();
+				}
+				if (static_cast<size_t>(account_id) < core->mwi_enabled.size() &&
+				    core->mwi_enabled[account_id] && (recovered || !core->mwi_subs[account_id])) {
+					core->mwi_unsupported[account_id] = false;
+					tsip_mwi_subscribe_account(core, account_id);
+				}
 			}
 		}
 		break;
@@ -982,6 +1178,11 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 					m.direction = TSIP_CALL_DIR_INBOUND;
 				else if (ev_type == UA_EVENT_CALL_OUTGOING)
 					m.direction = TSIP_CALL_DIR_OUTBOUND;
+			}
+			if (ev_type == UA_EVENT_CALL_INCOMING) {
+				m.was_offered = true;
+			} else if (ev_type == UA_EVENT_CALL_RINGING && m.direction == TSIP_CALL_DIR_INBOUND) {
+				m.was_offered = true;
 			}
 			if (m.started_utc_ms == 0) {
 				m.started_utc_ms = utc_now_ms();
@@ -1061,8 +1262,8 @@ static void on_ua_event(struct ua *ua, enum ua_event ev_type,
 			ev.data.call.started_utc_ms = (meta.started_utc_ms != 0) ? meta.started_utc_ms : now;
 			ev.data.call.connected_utc_ms = meta.connected_utc_ms;
 			ev.data.call.ended_utc_ms = now;
-			ev.data.call.disposition = tsip_core_classify_call_outcome(
-			    meta.direction, meta.ever_established ? 1 : 0, 0, ev.data.call.sip_code, prm);
+			ev.data.call.disposition = tsip_core_classify_call_outcome_v2(
+			    meta.direction, meta.was_offered ? 1 : 0, meta.ever_established ? 1 : 0, 0, ev.data.call.sip_code, prm);
 			{
 				std::string rmLog = "[CALL] Call removed uid=" + std::to_string(call_uid) +
 				                    " (remote/protocol close, reason=" + (prm ? prm : "") + ")";
@@ -1253,6 +1454,11 @@ static void worker_main(tsip_core *core) {
 
 	core->uas.assign(core->accounts.size(), nullptr);
 	core->had_reg_failure.assign(core->accounts.size(), false);
+	core->mwi_enabled.assign(core->accounts.size(), false);
+	core->mwi_mailbox.assign(core->accounts.size(), "");
+	core->mwi_unsupported.assign(core->accounts.size(), false);
+	core->mwi_subs.assign(core->accounts.size(), nullptr);
+	sipevent_register_unsolicited_handler("message-summary", mwi_unsolicited_handler);
 	for (size_t i = 0; i < core->accounts.size(); ++i) {
 		std::string aor;
 		int aor_err = build_aor(core->accounts[i], aor);
@@ -1323,6 +1529,16 @@ static void worker_main(tsip_core *core) {
 
 	tmr_cancel(&core->dtmf_tmr);
 	core->dtmf_call_uid = 0;
+	for (size_t i = 0; i < core->mwi_subs.size(); ++i) {
+		if (core->mwi_subs[i]) {
+			core->mwi_subs[i] = static_cast<struct sipsub *>(mem_deref(core->mwi_subs[i]));
+		}
+	}
+	core->mwi_subs.clear();
+	core->mwi_enabled.clear();
+	core->mwi_mailbox.clear();
+	core->mwi_unsupported.clear();
+	sipevent_reset_unsolicited_handlers();
 	dialog_info_subscriber_close();
 	presence_subscriber_close();
 	{
@@ -1645,11 +1861,12 @@ int tsip_core_has_tls_srtp(void) {
 #endif
 }
 
-tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t dir,
-                                                         int ever_established,
-                                                         int local_hangup,
-                                                         int sip_code,
-                                                         const char *reason) {
+tsip_call_disposition_t tsip_core_classify_call_outcome_v2(tsip_call_direction_t dir,
+                                                            int was_offered,
+                                                            int ever_established,
+                                                            int local_hangup,
+                                                            int sip_code,
+                                                            const char *reason) {
 	if (ever_established != 0)
 		return TSIP_CALL_DISP_ANSWERED;
 
@@ -1665,11 +1882,19 @@ tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t di
 	}
 
 	if (dir == TSIP_CALL_DIR_INBOUND) {
-		if (sip_code == 487 || contains_ci(reason, "cancel") || contains_ci(reason, "terminated"))
-			return TSIP_CALL_DISP_CALLER_CANCELED;
-		if (sip_code == 408 || sip_code == 480 ||
-		    contains_ci(reason, "timeout") || contains_ci(reason, "no answer") || contains_ci(reason, "missed"))
+		if (was_offered == 0) {
+			if (sip_code >= 400 && sip_code != 487)
+				return TSIP_CALL_DISP_FAILED;
+			return TSIP_CALL_DISP_UNKNOWN;
+		}
+		const bool empty_reason = (!reason || !reason[0]);
+		if (sip_code == 487 || sip_code == 408 || sip_code == 480 ||
+		    contains_ci(reason, "cancel") || contains_ci(reason, "terminated") ||
+		    contains_ci(reason, "timeout") || contains_ci(reason, "no answer") ||
+		    contains_ci(reason, "missed") ||
+		    (sip_code == 0 && (empty_reason || contains_ci(reason, "unknown error")))) {
 			return TSIP_CALL_DISP_MISSED;
+		}
 		if (sip_code >= 400)
 			return TSIP_CALL_DISP_FAILED;
 		return TSIP_CALL_DISP_UNKNOWN;
@@ -1683,6 +1908,137 @@ tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t di
 	}
 
 	return TSIP_CALL_DISP_UNKNOWN;
+}
+
+tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t dir,
+                                                         int ever_established,
+                                                         int local_hangup,
+                                                         int sip_code,
+                                                         const char *reason) {
+	return tsip_core_classify_call_outcome_v2(
+	    dir, (dir == TSIP_CALL_DIR_INBOUND) ? 1 : 0, ever_established, local_hangup, sip_code, reason);
+}
+
+int tsip_core_parse_mwi_body(const char *body, size_t len, tsip_mwi_info_t *out) {
+	if (!out)
+		return EINVAL;
+	std::memset(out, 0, sizeof(*out));
+	if (!body || len == 0)
+		return EINVAL;
+
+	bool saw_messages_waiting = false;
+	std::string text(body, len);
+	size_t pos = 0;
+	while (pos < text.size()) {
+		size_t eol = text.find('\n', pos);
+		if (eol == std::string::npos)
+			eol = text.size();
+		std::string line = text.substr(pos, eol - pos);
+		pos = eol + 1;
+
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.pop_back();
+		size_t lead = 0;
+		while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t'))
+			++lead;
+		if (lead > 0)
+			line.erase(0, lead);
+		if (line.empty())
+			continue;
+
+		size_t colon = line.find(':');
+		if (colon == std::string::npos)
+			continue;
+		std::string key = line.substr(0, colon);
+		std::string val = line.substr(colon + 1);
+		for (char &ch : key)
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		size_t vlead = 0;
+		while (vlead < val.size() && (val[vlead] == ' ' || val[vlead] == '\t'))
+			++vlead;
+		if (vlead > 0)
+			val.erase(0, vlead);
+
+		if (key == "messages-waiting") {
+			std::string vlow = val;
+			for (char &ch : vlow)
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			if (vlow.rfind("yes", 0) == 0) {
+				out->messages_waiting = 1;
+				saw_messages_waiting = true;
+			} else if (vlow.rfind("no", 0) == 0) {
+				out->messages_waiting = 0;
+				saw_messages_waiting = true;
+			}
+		} else if (key == "message-account") {
+			copy_str(out->account_uri, sizeof(out->account_uri), val.c_str());
+		} else if (key == "voice-message") {
+			int n = 0, o = 0, un = 0, uo = 0;
+			int parsed = std::sscanf(val.c_str(), "%d/%d (%d/%d)", &n, &o, &un, &uo);
+			if (parsed >= 2) {
+				out->voice_new = (n >= 0) ? n : 0;
+				out->voice_old = (o >= 0) ? o : 0;
+				if (parsed >= 3) out->voice_urgent_new = (un >= 0) ? un : 0;
+				if (parsed >= 4) out->voice_urgent_old = (uo >= 0) ? uo : 0;
+			}
+		}
+	}
+
+	if (!saw_messages_waiting)
+		return EBADMSG;
+
+	out->supported = 1;
+	if (out->voice_new > 0) {
+		std::snprintf(out->status_text, sizeof(out->status_text),
+		              "%d new, %d saved", out->voice_new, out->voice_old);
+	} else {
+		std::snprintf(out->status_text, sizeof(out->status_text),
+		              "No new messages (%d saved)", out->voice_old);
+	}
+	return 0;
+}
+
+int tsip_core_set_mwi_config(tsip_core_t *core, int account_id, int enabled, const char *mailbox_uri) {
+	if (!core || account_id < 0)
+		return EINVAL;
+	core_cmd cmd{};
+	cmd.id = CMD_SET_MWI_CONFIG;
+	cmd.account_id = account_id;
+	cmd.int_arg = enabled ? 1 : 0;
+	cmd.str_arg = mailbox_uri ? mailbox_uri : "";
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+int tsip_core_set_speaker_volume(tsip_core_t *core, int percent) {
+	if (percent < 0) percent = 0;
+	if (percent > 100) percent = 100;
+#ifdef _WIN32
+	wasapi_set_play_volume(percent);
+#endif
+	if (!core)
+		return 0;
+	core->speaker_volume.store(percent, std::memory_order_relaxed);
+	core_cmd cmd{};
+	cmd.id = CMD_SET_SPEAKER_VOLUME;
+	cmd.int_arg = percent;
+	return enqueue_cmd(core, std::move(cmd));
+}
+
+void tsip_core_scale_pcm16(int16_t *samples, size_t count, int percent) {
+	if (!samples || count == 0)
+		return;
+	if (percent <= 0) {
+		std::memset(samples, 0, count * sizeof(int16_t));
+		return;
+	}
+	if (percent >= 100)
+		return;
+	for (size_t i = 0; i < count; ++i) {
+		int32_t scaled = (static_cast<int32_t>(samples[i]) * percent) / 100;
+		if (scaled > 32767) scaled = 32767;
+		else if (scaled < -32768) scaled = -32768;
+		samples[i] = static_cast<int16_t>(scaled);
+	}
 }
 
 } // extern "C"

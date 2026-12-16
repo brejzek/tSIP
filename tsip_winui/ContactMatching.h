@@ -233,4 +233,16 @@ inline ContactMatchResult MatchContactNumber(const std::vector<PhonebookContact>
 	return res;
 }
 
+inline ContactMatchResult FindBestContactMatchCombined(const std::string &peer_uri_or_number,
+                                                       const std::vector<PhonebookContact> &personal,
+                                                       const std::vector<PhonebookContact> &company) {
+	ContactMatchResult res = MatchContactNumber(personal, peer_uri_or_number);
+	if (res.kind != ContactMatchKind::None && res.kind != ContactMatchKind::Ambiguous)
+		return res;
+	ContactMatchResult comp = MatchContactNumber(company, peer_uri_or_number);
+	if (comp.kind != ContactMatchKind::None)
+		return comp;
+	return res;
+}
+
 } // namespace tsip_winui_dir

@@ -97,7 +97,8 @@ typedef enum tsip_event_type {
 	TSIP_EVENT_LOG,
 	TSIP_EVENT_AUDIO_ERROR,
 	TSIP_EVENT_TRANSFER_STATE,
-	TSIP_EVENT_CALL_DIAGNOSTICS
+	TSIP_EVENT_CALL_DIAGNOSTICS,
+	TSIP_EVENT_MWI_STATE
 } tsip_event_type_t;
 
 typedef struct tsip_event {
@@ -170,6 +171,17 @@ typedef struct tsip_event {
 			int tx_audio_active;
 			int rx_audio_active;
 		} diag;
+		struct {
+			int account_id;
+			int supported;         /* 1 = valid MWI data received, 0 = unsupported/failed */
+			int messages_waiting;  /* 1 = yes, 0 = no */
+			int voice_new;
+			int voice_old;
+			int voice_urgent_new;
+			int voice_urgent_old;
+			char account_uri[128];
+			char status_text[128];
+		} mwi;
 	} data;
 } tsip_event_t;
 
@@ -276,6 +288,38 @@ tsip_call_disposition_t tsip_core_classify_call_outcome(tsip_call_direction_t di
                                                          int local_hangup,
                                                          int sip_code,
                                                          const char *reason);
+
+/** Classify call outcome with explicit offered/ringing state so unoffered inbound calls are not marked Missed. */
+tsip_call_disposition_t tsip_core_classify_call_outcome_v2(tsip_call_direction_t dir,
+                                                            int was_offered,
+                                                            int ever_established,
+                                                            int local_hangup,
+                                                            int sip_code,
+                                                            const char *reason);
+
+typedef struct tsip_mwi_info {
+	int account_id;
+	int supported;
+	int messages_waiting;
+	int voice_new;
+	int voice_old;
+	int voice_urgent_new;
+	int voice_urgent_old;
+	char account_uri[128];
+	char status_text[128];
+} tsip_mwi_info_t;
+
+/** Parse an RFC 3842 application/simple-message-summary body. Returns 0 on valid parse. */
+int tsip_core_parse_mwi_body(const char *body, size_t len, tsip_mwi_info_t *out);
+
+/** Configure MWI message-summary subscription for account_id (mailbox_uri NULL/empty = account AOR). */
+int tsip_core_set_mwi_config(tsip_core_t *core, int account_id, int enabled, const char *mailbox_uri);
+
+/** Set call speaker playback volume (0-100%) without reconnecting SIP or changing Windows master volume. */
+int tsip_core_set_speaker_volume(tsip_core_t *core, int percent);
+
+/** Scale 16-bit signed PCM samples by percent (0-100%) with clipping protection. */
+void tsip_core_scale_pcm16(int16_t *samples, size_t count, int percent);
 
 #ifdef __cplusplus
 }

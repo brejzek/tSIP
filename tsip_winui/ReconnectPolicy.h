@@ -18,9 +18,14 @@ class ReconnectPolicy {
 public:
 	static constexpr uint32_t kBaseDelayMs = 2000;
 	static constexpr uint32_t kMaxDelayMs = 60000;
+	static constexpr uint32_t kMaxConsecutiveAuthChallenges = 3;
 
 	static bool IsPermanentAuthFailure(int sip_code) {
-		return sip_code == 401 || sip_code == 403 || sip_code == 404 || sip_code == 407;
+		return sip_code == 403 || sip_code == 404;
+	}
+
+	static bool IsAuthChallengeFailure(int sip_code) {
+		return sip_code == 401 || sip_code == 407;
 	}
 
 	ReconnectDecision OnRegistrationFailed(int sip_code, uint32_t jitter_seed) {
@@ -30,9 +35,23 @@ public:
 			m_pending = false;
 			d.should_schedule = false;
 			d.auth_halted = true;
-			d.reason = "Authentication/account rejected (SIP " + std::to_string(sip_code) +
+			d.reason = "Account rejected (SIP " + std::to_string(sip_code) +
 			           "); automatic reconnect halted until credentials or settings change.";
 			return d;
+		}
+		if (IsAuthChallengeFailure(sip_code)) {
+			++m_consecutive_auth_failures;
+			if (m_consecutive_auth_failures >= kMaxConsecutiveAuthChallenges) {
+				m_auth_halted = true;
+				m_pending = false;
+				d.should_schedule = false;
+				d.auth_halted = true;
+				d.reason = "Authentication rejected repeatedly (SIP " + std::to_string(sip_code) +
+				           "); automatic reconnect halted until credentials or settings change.";
+				return d;
+			}
+		} else {
+			m_consecutive_auth_failures = 0;
 		}
 		if (m_auth_halted) {
 			d.should_schedule = false;
@@ -71,6 +90,7 @@ public:
 
 	void OnRegistrationSucceeded() {
 		m_attempt = 0;
+		m_consecutive_auth_failures = 0;
 		m_pending = false;
 		m_auth_halted = false;
 	}
@@ -81,12 +101,14 @@ public:
 
 	void OnCredentialsOrConfigChanged() {
 		m_attempt = 0;
+		m_consecutive_auth_failures = 0;
 		m_pending = false;
 		m_auth_halted = false;
 	}
 
 	void OnManualReconnect() {
 		m_attempt = 0;
+		m_consecutive_auth_failures = 0;
 		m_pending = false;
 		m_auth_halted = false;
 	}
@@ -94,9 +116,11 @@ public:
 	bool IsAuthHalted() const { return m_auth_halted; }
 	bool IsPending() const { return m_pending; }
 	uint32_t AttemptCount() const { return m_attempt; }
+	uint32_t ConsecutiveAuthFailures() const { return m_consecutive_auth_failures; }
 
 private:
 	uint32_t m_attempt{0};
+	uint32_t m_consecutive_auth_failures{0};
 	bool m_pending{false};
 	bool m_auth_halted{false};
 };

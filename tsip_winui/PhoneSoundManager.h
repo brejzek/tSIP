@@ -26,6 +26,7 @@ public:
 	void SetDevices(const std::string &ringtone_device_id, const std::string &call_speaker_device_id);
 	void SetContinuousState(ContinuousSoundMode mode, int ringtone_volume, bool is_test_ringtone);
 	void PlayKeypadTone(char digit);
+	void PlayVoicemailAlert(int volume_percent);
 	void NotifyAudioDeviceChanged();
 	void SetRingbackProfile(const RingbackProfile &profile);
 
@@ -50,6 +51,8 @@ private:
 
 	char m_pending_keypad_digit{'\0'};
 	uint64_t m_keypad_seq{0};
+	uint64_t m_voicemail_alert_seq{0};
+	int m_voicemail_alert_vol{80};
 
 	std::atomic<bool> m_running{false};
 	std::atomic<bool> m_stop_requested{false};

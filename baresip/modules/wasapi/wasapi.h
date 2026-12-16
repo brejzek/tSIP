@@ -79,4 +79,13 @@ int wasapi_play_alloc(struct auplay_st **stp, struct auplay *ap,
 		      struct auplay_prm *prm, const char *device,
 		      auplay_write_h *wh, void *arg);
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+void wasapi_set_play_volume(int percent);
+int wasapi_get_play_volume(void);
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* WASAPI_H */

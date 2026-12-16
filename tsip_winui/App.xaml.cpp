@@ -37,7 +37,14 @@ void App::OnLaunched(LaunchActivatedEventArgs const &) {
 		impl->ApplyThemeOverride(themeOverride);
 	}
 	m_window = impl.as<Window>();
-	m_window.Activate();
+	const wchar_t *cmd = GetCommandLineW();
+	const bool forceShow = (cmd && std::wcsstr(cmd, L"--show") != nullptr);
+	const bool startMinArg = (cmd && std::wcsstr(cmd, L"--minimized") != nullptr);
+	if (!forceShow && (startMinArg || impl->ShouldStartMinimizedToTray())) {
+		impl->HideToTray();
+	} else {
+		m_window.Activate();
+	}
 }
 
 } // namespace winrt::tsip_winui::implementation

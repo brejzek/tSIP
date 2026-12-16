@@ -2,6 +2,7 @@
 #include "MainWindow.xaml.h"
 #include "MainWindow.xaml.g.hpp"
 #include "BlfConfigHelper.h"
+#include "LogRedactor.h"
 #if __has_include("MainWindow.g.cpp")
 #include "MainWindow.g.cpp"
 #endif
@@ -16,6 +17,7 @@
 
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Interop.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <winrt/Microsoft.UI.Text.h>
 #include <winrt/Microsoft.UI.Windowing.h>
@@ -92,6 +94,22 @@ std::filesystem::path get_phonebook_path() {
 
 std::filesystem::path get_history_path() {
 	return get_settings_path().parent_path() / L"call_history.json";
+}
+
+std::filesystem::path get_company_cache_path() {
+	return get_settings_path().parent_path() / L"company_contacts_cache.json";
+}
+
+std::filesystem::path get_log_dir_path() {
+	return get_settings_path().parent_path();
+}
+
+std::filesystem::path get_executable_dir() {
+	wchar_t buf[MAX_PATH]{};
+	DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH)
+		return std::filesystem::current_path();
+	return std::filesystem::path(buf).parent_path();
 }
 
 std::string format_local_timestamp(uint64_t utc_ms) {
@@ -179,6 +197,17 @@ MainWindow::MainWindow() {
 
 	if (auto appWindow = AppWindow()) {
 		appWindow.Resize({1080, 700});
+		std::filesystem::path icoPath = get_executable_dir() / L"Assets" / L"cws_logo.ico";
+		if (std::filesystem::exists(icoPath)) {
+			appWindow.SetIcon(winrt::hstring(icoPath.wstring()));
+		}
+		if (HWND hwnd = winrt::Microsoft::UI::GetWindowFromWindowId(appWindow.Id())) {
+			HINSTANCE hInst = GetModuleHandleW(nullptr);
+			HICON hBig = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_CWS_APPICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+			HICON hSmall = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_CWS_APPICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+			if (hBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBig));
+			if (hSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSmall));
+		}
 	}
 
 	auto dq = DispatcherQueue();
@@ -219,7 +248,13 @@ MainWindow::MainWindow() {
 	StartDirectoryWriter();
 	BlfInCallModeBox().SelectedIndex(m_blf_click_mode == 1 ? 1 : 0);
 	BlfDensityBox().SelectedIndex(static_cast<int>(m_sidecar.density));
-	VerboseSipTraceCheck().IsChecked(m_verbose_sip_trace);
+	CallVolumeSlider().Value(static_cast<double>(m_call_volume));
+	CallVolumeText().Text(to_hstr(std::to_string(m_call_volume) + "%"));
+	m_controller.SetSpeakerVolume(m_call_volume);
+	{
+		std::string cacheErr;
+		m_company_dir.LoadCache(get_company_cache_path(), cacheErr);
+	}
 	ApplyThemeMode();
 	UpdateSidecarChrome();
 	RebuildSidecarGrid();
@@ -227,7 +262,19 @@ MainWindow::MainWindow() {
 	RebuildContactsList();
 	RebuildHistoryList();
 	UpdateMissedBadge();
+	UpdateVoicemailUi();
 	UpdateResponsiveLayout(1080.0);
+	if (!m_company_csv_path.empty()) {
+		RefreshCompanyDirectoryAsync(false);
+	}
+	m_company_refresh_timer = DispatcherTimer();
+	m_company_refresh_timer.Interval(std::chrono::minutes((std::max)(1, m_company_refresh_min)));
+	m_company_refresh_timer.Tick([this](auto &&, auto &&) {
+		if (!m_company_csv_path.empty()) {
+			RefreshCompanyDirectoryAsync(false);
+		}
+	});
+	m_company_refresh_timer.Start();
 
 	RefreshAudioInventory(false, false);
 
@@ -251,9 +298,13 @@ MainWindow::MainWindow() {
 	m_notif_mgr.SetEnabled(m_desktop_notifications_enabled);
 	m_notif_mgr.Initialize(
 	    dq,
-	    [weak]() {
+	    [weak](const std::string &action) {
 		    if (auto strong = weak.get()) {
-			    strong->BringWindowToForeground();
+			    strong->RestoreFromTray();
+			    if (action == "voicemail") {
+				    strong->VoicemailBtn().Focus(FocusState::Programmatic);
+				    strong->FooterLogText().Text(L"New voicemail available — click Voicemail to listen.");
+			    }
 		    }
 	    },
 	    [weak](const std::string &msg) {
@@ -261,6 +312,69 @@ MainWindow::MainWindow() {
 			    strong->AppendDiagLog(msg);
 		    }
 	    });
+
+	{
+		tsip_win32::TrayCallbacks trayCb{};
+		trayCb.on_open = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) strong->RestoreFromTray();
+			});
+		};
+		trayCb.on_voicemail = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) {
+						strong->RestoreFromTray();
+						strong->OnVoicemailClick(nullptr, RoutedEventArgs{});
+					}
+			});
+		};
+		trayCb.on_settings = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) {
+						strong->RestoreFromTray();
+						strong->OnSettingsClick(nullptr, RoutedEventArgs{});
+					}
+			});
+		};
+		trayCb.on_exit = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) strong->RequestFullExit();
+			});
+		};
+		trayCb.on_resume = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) strong->OnSystemResume();
+			});
+		};
+		trayCb.on_system_shutdown = [dq, aliveFlag, weak]() {
+			if (!aliveFlag->load(std::memory_order_acquire) || !dq) return;
+			dq.TryEnqueue([aliveFlag, weak]() {
+				if (aliveFlag->load(std::memory_order_acquire))
+					if (auto strong = weak.get()) strong->RequestFullExit();
+			});
+		};
+		m_tray_mgr.Initialize(trayCb, IDI_CWS_APPICON);
+	}
+
+	if (auto appWindow = AppWindow()) {
+		appWindow.Closing([this](winrt::Microsoft::UI::Windowing::AppWindow const &, winrt::Microsoft::UI::Windowing::AppWindowClosingEventArgs const &args) {
+			if (tsip_win32::DecideWindowCloseAction(m_close_to_tray, m_force_exit, false) ==
+			    tsip_win32::TrayCloseDecision::HideToTray) {
+				args.Cancel(true);
+				HideToTray();
+			}
+		});
+	}
 
 	m_early_media_timer = DispatcherTimer();
 	m_early_media_timer.Interval(std::chrono::milliseconds(250));
@@ -486,6 +600,7 @@ MainWindow::MainWindow() {
 
 	Closed([this](auto &&, auto &&) {
 		m_ui_alive->store(false, std::memory_order_release);
+		m_tray_mgr.Shutdown();
 		m_net_monitor.Stop();
 		m_audio_mgr.StopMonitoring();
 		if (m_call_timer) {
@@ -515,6 +630,7 @@ MainWindow::MainWindow() {
 
 MainWindow::~MainWindow() {
 	m_ui_alive->store(false, std::memory_order_release);
+	m_tray_mgr.Shutdown();
 	m_net_monitor.Stop();
 	m_audio_mgr.StopMonitoring();
 	if (m_call_timer) {
@@ -531,6 +647,12 @@ MainWindow::~MainWindow() {
 	}
 	if (m_net_debounce_timer) {
 		m_net_debounce_timer.Stop();
+	}
+	if (m_diag_auto_off_timer) {
+		m_diag_auto_off_timer.Stop();
+	}
+	if (m_company_refresh_timer) {
+		m_company_refresh_timer.Stop();
 	}
 	m_sound_logic.SetTestRingtone(false);
 	m_sound_logic.ResetAllCalls();
@@ -677,6 +799,8 @@ void MainWindow::LoadSettings() {
 			m_ringtone_enabled = obj.GetNamedBoolean(L"ringtone_enabled", true);
 		if (obj.HasKey(L"ringtone_volume"))
 			m_ringtone_volume = tsip_win32::ClampVolumePercent(static_cast<int>(obj.GetNamedNumber(L"ringtone_volume", 80)));
+		if (obj.HasKey(L"call_volume"))
+			m_call_volume = tsip_win32::ClampVolumePercent(static_cast<int>(obj.GetNamedNumber(L"call_volume", 100)));
 		if (obj.HasKey(L"ringtone_device_id"))
 			m_ringtone_device_id = to_utf8(obj.GetNamedString(L"ringtone_device_id", L""));
 		if (obj.HasKey(L"ringtone_device_name"))
@@ -687,6 +811,29 @@ void MainWindow::LoadSettings() {
 			m_ringback_enabled = obj.GetNamedBoolean(L"ringback_enabled", true);
 		if (obj.HasKey(L"desktop_notifications_enabled"))
 			m_desktop_notifications_enabled = obj.GetNamedBoolean(L"desktop_notifications_enabled", true);
+		if (obj.HasKey(L"voicemail_dial")) {
+			m_voicemail_dial = trim_ascii(to_utf8(obj.GetNamedString(L"voicemail_dial", L"*97")));
+			if (m_voicemail_dial.empty())
+				m_voicemail_dial = "*97";
+		}
+		if (obj.HasKey(L"mwi_enabled"))
+			m_mwi_enabled = obj.GetNamedBoolean(L"mwi_enabled", true);
+		if (obj.HasKey(L"mwi_mailbox"))
+			m_mwi_mailbox = trim_ascii(to_utf8(obj.GetNamedString(L"mwi_mailbox", L"")));
+		if (obj.HasKey(L"mwi_notify_enabled"))
+			m_mwi_notify_enabled = obj.GetNamedBoolean(L"mwi_notify_enabled", true);
+		if (obj.HasKey(L"company_contacts_csv_path"))
+			m_company_csv_path = trim_ascii(to_utf8(obj.GetNamedString(L"company_contacts_csv_path", L"")));
+		if (obj.HasKey(L"company_contacts_refresh_min")) {
+			int rm = static_cast<int>(obj.GetNamedNumber(L"company_contacts_refresh_min", 5));
+			m_company_refresh_min = (std::max)(1, (std::min)(1440, rm));
+		}
+		if (obj.HasKey(L"close_to_tray"))
+			m_close_to_tray = obj.GetNamedBoolean(L"close_to_tray", true);
+		if (obj.HasKey(L"start_minimized_to_tray"))
+			m_start_minimized_to_tray = obj.GetNamedBoolean(L"start_minimized_to_tray", false);
+		if (obj.HasKey(L"launch_at_signin"))
+			m_launch_at_signin = obj.GetNamedBoolean(L"launch_at_signin", false);
 		if (obj.HasKey(L"theme_mode")) {
 			int tm = static_cast<int>(obj.GetNamedNumber(L"theme_mode", 0));
 			if (tm >= 0 && tm <= 2)
@@ -735,8 +882,14 @@ void MainWindow::LoadSettings() {
 					auto ko = kv.GetObject();
 					tsip_winui_cfg::BlfSidecarKey k;
 					k.id = trim_ascii(to_utf8(ko.GetNamedString(L"id", L"")));
+					if (ko.HasKey(L"key_type")) {
+						tsip_winui_cfg::ParseSidecarKeyType(to_utf8(ko.GetNamedString(L"key_type", L"blf")), k.key_type);
+					}
 					k.extension = trim_ascii(to_utf8(ko.GetNamedString(L"ext", L"")));
 					k.display_name = trim_ascii(to_utf8(ko.GetNamedString(L"name", L"")));
+					if (ko.HasKey(L"description")) {
+						k.description = trim_ascii(to_utf8(ko.GetNamedString(L"description", L"")));
+					}
 					k.row = static_cast<int>(ko.GetNamedNumber(L"row", 0));
 					if (ko.HasKey(L"col")) {
 						k.col = static_cast<int>(ko.GetNamedNumber(L"col", 0));
@@ -845,11 +998,21 @@ void MainWindow::SaveSettings() {
 		obj.Insert(L"verbose_sip_trace", Windows::Data::Json::JsonValue::CreateBooleanValue(m_verbose_sip_trace));
 		obj.Insert(L"ringtone_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_ringtone_enabled));
 		obj.Insert(L"ringtone_volume", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(m_ringtone_volume)));
+		obj.Insert(L"call_volume", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(m_call_volume)));
 		obj.Insert(L"ringtone_device_id", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(m_ringtone_device_id)));
 		obj.Insert(L"ringtone_device_name", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(m_ringtone_device_name)));
 		obj.Insert(L"keypad_sounds_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_keypad_sounds_enabled));
 		obj.Insert(L"ringback_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_ringback_enabled));
 		obj.Insert(L"desktop_notifications_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_desktop_notifications_enabled));
+		obj.Insert(L"voicemail_dial", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(m_voicemail_dial.empty() ? "*97" : m_voicemail_dial)));
+		obj.Insert(L"mwi_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_mwi_enabled));
+		obj.Insert(L"mwi_mailbox", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(m_mwi_mailbox)));
+		obj.Insert(L"mwi_notify_enabled", Windows::Data::Json::JsonValue::CreateBooleanValue(m_mwi_notify_enabled));
+		obj.Insert(L"company_contacts_csv_path", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(m_company_csv_path)));
+		obj.Insert(L"company_contacts_refresh_min", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(m_company_refresh_min)));
+		obj.Insert(L"close_to_tray", Windows::Data::Json::JsonValue::CreateBooleanValue(m_close_to_tray));
+		obj.Insert(L"start_minimized_to_tray", Windows::Data::Json::JsonValue::CreateBooleanValue(m_start_minimized_to_tray));
+		obj.Insert(L"launch_at_signin", Windows::Data::Json::JsonValue::CreateBooleanValue(m_launch_at_signin));
 		obj.Insert(L"theme_mode", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(m_theme_mode)));
 		obj.Insert(L"blf_click_mode", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(m_blf_click_mode)));
 		obj.Insert(L"workspace_expanded", Windows::Data::Json::JsonValue::CreateBooleanValue(m_workspace_expanded));
@@ -866,8 +1029,12 @@ void MainWindow::SaveSettings() {
 		for (const auto &k : m_sidecar.keys) {
 			Windows::Data::Json::JsonObject ko;
 			ko.Insert(L"id", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(k.id)));
+			ko.Insert(L"key_type", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(tsip_winui_cfg::SidecarKeyTypeToString(k.key_type))));
 			ko.Insert(L"ext", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(k.extension)));
 			ko.Insert(L"name", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(k.display_name)));
+			if (!k.description.empty()) {
+				ko.Insert(L"description", Windows::Data::Json::JsonValue::CreateStringValue(to_hstr(k.description)));
+			}
 			ko.Insert(L"row", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(k.row)));
 			ko.Insert(L"col", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(k.col)));
 			ko.Insert(L"click_action", Windows::Data::Json::JsonValue::CreateNumberValue(static_cast<double>(static_cast<int>(k.click_action))));
@@ -997,6 +1164,14 @@ void MainWindow::OnNetworkChanged() {
 		m_net_debounce_timer.Stop();
 		m_net_debounce_timer.Start();
 	}
+	if (!m_company_csv_path.empty()) {
+		RefreshCompanyDirectoryAsync(false);
+	}
+}
+
+void MainWindow::OnSystemResume() {
+	AppendDiagLog("[SYS] Windows resume detected; refreshing network/directory state.");
+	OnNetworkChanged();
 }
 
 void MainWindow::ScheduleReconnectIfNeeded(int sip_code) {
@@ -1193,15 +1368,15 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	audioHeader.Margin(Thickness{0, 6, 0, 0});
 
 	ComboBox micBox;
-	micBox.Header(box_value(L"Microphone (Capture Input)"));
+	micBox.Header(box_value(L"Microphone / Input Device"));
 	micBox.HorizontalAlignment(HorizontalAlignment::Stretch);
 
 	ComboBox speakerBox;
-	speakerBox.Header(box_value(L"Speaker / Headset (Playback Output)"));
+	speakerBox.Header(box_value(L"Call Speaker / Output Device"));
 	speakerBox.HorizontalAlignment(HorizontalAlignment::Stretch);
 
 	ComboBox ringtoneDevBox;
-	ringtoneDevBox.Header(box_value(L"Ringtone Output Device"));
+	ringtoneDevBox.Header(box_value(L"Ringtone & Notification Output Device"));
 	ringtoneDevBox.HorizontalAlignment(HorizontalAlignment::Stretch);
 
 	TextBlock audioSummaryText;
@@ -1507,8 +1682,28 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	soundTestRow.Children().Append(testRingtoneBtn);
 	soundTestRow.Children().Append(testNotifBtn);
 
+	TextBlock callVolLabel;
+	callVolLabel.FontSize(12);
+	callVolLabel.Text(to_hstr("Call speaker volume: " + std::to_string(m_call_volume) + "%"));
+
+	Slider callVolSlider;
+	callVolSlider.Minimum(0);
+	callVolSlider.Maximum(100);
+	callVolSlider.StepFrequency(5);
+	callVolSlider.Value(static_cast<double>(m_call_volume));
+	callVolSlider.ValueChanged([weak, callVolLabel, callVolSlider](auto &&, auto &&) {
+		int vol = tsip_win32::ClampVolumePercent(static_cast<int>(callVolSlider.Value()));
+		callVolLabel.Text(to_hstr("Call speaker volume: " + std::to_string(vol) + "%"));
+		if (auto strong = weak.get()) {
+			strong->m_call_volume = vol;
+			strong->CallVolumeSlider().Value(static_cast<double>(vol));
+			strong->CallVolumeText().Text(to_hstr(std::to_string(vol) + "%"));
+			strong->m_controller.SetSpeakerVolume(vol);
+		}
+	});
+
 	TextBlock blfHeader;
-	blfHeader.Text(L"BLF Sidecar");
+	blfHeader.Text(L"Sidecar");
 	blfHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
 	blfHeader.Margin(Thickness{0, 6, 0, 0});
 
@@ -1516,7 +1711,61 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	blfNoteText.FontSize(12);
 	blfNoteText.Opacity(0.78);
 	blfNoteText.TextWrapping(TextWrapping::Wrap);
-	blfNoteText.Text(L"Configure BLF keys directly on the two-column sidecar using the Locked / Unlocked toggle.");
+	blfNoteText.Text(L"Configure BLF and Speed Dial keys directly on the two-column Sidecar using the Locked / Unlocked toggle.");
+
+	// Voicemail & MWI Section
+	TextBlock vmHeader;
+	vmHeader.Text(L"Voicemail & Message Waiting (MWI)");
+	vmHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+	vmHeader.Margin(Thickness{0, 6, 0, 0});
+
+	TextBox vmDialBox;
+	vmDialBox.Header(box_value(L"Voicemail Access Code / Dial String"));
+	vmDialBox.PlaceholderText(L"*97");
+	vmDialBox.Text(to_hstr(m_voicemail_dial.empty() ? "*97" : m_voicemail_dial));
+
+	CheckBox mwiEnabledCheck;
+	mwiEnabledCheck.Content(box_value(L"Subscribe to SIP Message Waiting Indication (message-summary)"));
+	mwiEnabledCheck.IsChecked(m_mwi_enabled);
+
+	TextBox mwiMailboxBox;
+	mwiMailboxBox.Header(box_value(L"Optional Monitored Mailbox URI / Extension (blank = account AOR)"));
+	mwiMailboxBox.PlaceholderText(L"Leave blank for this account's mailbox");
+	mwiMailboxBox.Text(to_hstr(m_mwi_mailbox));
+
+	CheckBox mwiNotifyCheck;
+	mwiNotifyCheck.Content(box_value(L"Show desktop notification when new voicemails arrive"));
+	mwiNotifyCheck.IsChecked(m_mwi_notify_enabled);
+
+	TextBlock mwiStatusSettingsText;
+	mwiStatusSettingsText.FontSize(11);
+	mwiStatusSettingsText.Opacity(0.78);
+	mwiStatusSettingsText.TextWrapping(TextWrapping::Wrap);
+	mwiStatusSettingsText.Text(to_hstr("MWI Status: " + m_mwi_status_text));
+
+	// Shared Company Directory Section
+	TextBlock coDirHeader;
+	coDirHeader.Text(L"Shared Company Directory (Read-Only CSV)");
+	coDirHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+	coDirHeader.Margin(Thickness{0, 6, 0, 0});
+
+	TextBox companyCsvBox;
+	companyCsvBox.Header(box_value(L"Local or UNC CSV Path (e.g. \\\\server\\share\\CWS\\phonebook.csv)"));
+	companyCsvBox.PlaceholderText(L"Leave blank to use Personal Contacts only");
+	companyCsvBox.Text(to_hstr(m_company_csv_path));
+
+	Button browseCompanyCsvBtn;
+	browseCompanyCsvBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
+	browseCompanyCsvBtn.Content(box_value(L"Browse CSV..."));
+	browseCompanyCsvBtn.Click([weak, companyCsvBox](IInspectable const &, RoutedEventArgs const &) {
+		auto strong = weak.get();
+		if (!strong)
+			return;
+		std::wstring p;
+		if (strong->ShowOpenFileDialog(L"CSV Files (*.csv)", L"*.csv", p)) {
+			companyCsvBox.Text(hstring(p));
+		}
+	});
 
 	TextBlock cfgHeader;
 	cfgHeader.Text(L"Configuration Import & Export");
@@ -1531,11 +1780,11 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 
 	Button exportBlfBtn;
 	exportBlfBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
-	exportBlfBtn.Content(box_value(L"Export BLF Layout"));
+	exportBlfBtn.Content(box_value(L"Export Sidecar Layout"));
 
 	Button importBlfBtn;
 	importBlfBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
-	importBlfBtn.Content(box_value(L"Import BLF Layout"));
+	importBlfBtn.Content(box_value(L"Import Sidecar Layout"));
 
 	StackPanel cfgRow1;
 	cfgRow1.Orientation(Orientation::Horizontal);
@@ -1566,6 +1815,109 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	audioFallbackCheck.Content(box_value(L"Fallback to Windows default audio device if preferred device disconnects"));
 	audioFallbackCheck.IsChecked(m_audio_fallback_to_default);
 
+	// Diagnostics Section (Relocated from Footer)
+	TextBlock diagHeader;
+	diagHeader.Text(L"Diagnostics");
+	diagHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+	diagHeader.Margin(Thickness{0, 6, 0, 0});
+
+	CheckBox verboseTraceCheck;
+	verboseTraceCheck.Content(box_value(L"Enable verbose SIP diagnostics (auto-off after 15 min)"));
+	verboseTraceCheck.IsChecked(m_verbose_sip_trace);
+	verboseTraceCheck.Click([weak, verboseTraceCheck](IInspectable const &, RoutedEventArgs const &) {
+		if (auto strong = weak.get()) {
+			bool en = verboseTraceCheck.IsChecked() ? verboseTraceCheck.IsChecked().Value() : false;
+			strong->SetVerboseSipTrace(en);
+		}
+	});
+
+	TextBlock diagSummaryText;
+	diagSummaryText.FontFamily(FontFamily(L"Consolas"));
+	diagSummaryText.FontSize(11);
+	diagSummaryText.Opacity(0.84);
+	diagSummaryText.TextWrapping(TextWrapping::Wrap);
+	{
+		std::ostringstream doss;
+		doss << "Registration: " << m_last_reg_summary << "\n"
+		     << "MWI: " << m_mwi_status_text << "\n"
+		     << "RTP: " << m_last_rtp_summary << "\n"
+		     << "Network: " << (m_is_registered ? "Registered / Online" : (m_controller.IsConnectedOrStarting() ? "Connecting / Active" : "Idle / Disconnected"));
+		diagSummaryText.Text(to_hstr(doss.str()));
+	}
+
+	Button copyDiagBtn;
+	copyDiagBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
+	copyDiagBtn.Content(box_value(L"Copy Sanitized Diagnostics"));
+
+	Button exportDiagBtn;
+	exportDiagBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
+	exportDiagBtn.Content(box_value(L"Export Diagnostic Bundle"));
+
+	Button openLogDirBtn;
+	openLogDirBtn.CornerRadius(CornerRadius{6, 6, 6, 6});
+	openLogDirBtn.Content(box_value(L"Open Log Folder"));
+
+	TextBlock diagActionStatus;
+	diagActionStatus.FontSize(11);
+	diagActionStatus.Opacity(0.8);
+
+	copyDiagBtn.Click([weak, diagActionStatus](IInspectable const &, RoutedEventArgs const &) {
+		if (auto strong = weak.get()) {
+			strong->CopyTextToClipboard(strong->BuildSanitizedDiagnosticsText(), "Sanitized diagnostics copied to clipboard.");
+			diagActionStatus.Text(L"Sanitized diagnostics copied to clipboard.");
+		}
+	});
+	exportDiagBtn.Click([weak](IInspectable const &, RoutedEventArgs const &) {
+		if (auto strong = weak.get()) {
+			strong->OpenDiagnosticExportDialog();
+		}
+	});
+	openLogDirBtn.Click([weak](IInspectable const &, RoutedEventArgs const &) {
+		if (auto strong = weak.get()) {
+			strong->OpenLogFolder();
+		}
+	});
+
+	StackPanel diagBtnRow;
+	diagBtnRow.Orientation(Orientation::Horizontal);
+	diagBtnRow.Spacing(8);
+	diagBtnRow.Children().Append(copyDiagBtn);
+	diagBtnRow.Children().Append(exportDiagBtn);
+	diagBtnRow.Children().Append(openLogDirBtn);
+
+	// General & System Tray Section
+	TextBlock generalHeader;
+	generalHeader.Text(L"General & System Tray");
+	generalHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+	generalHeader.Margin(Thickness{0, 6, 0, 0});
+
+	ComboBox closeBehaviorBox;
+	closeBehaviorBox.Header(box_value(L"Close Behavior"));
+	closeBehaviorBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+	closeBehaviorBox.Items().Append(box_value(L"Minimize to system tray"));
+	closeBehaviorBox.Items().Append(box_value(L"Exit application"));
+	closeBehaviorBox.SelectedIndex(m_close_to_tray ? 0 : 1);
+
+	CheckBox startMinCheck;
+	startMinCheck.Content(box_value(L"Start minimized to tray"));
+	startMinCheck.IsChecked(m_start_minimized_to_tray);
+
+	CheckBox launchSignInCheck;
+	launchSignInCheck.Content(box_value(L"Launch at Windows sign-in"));
+	launchSignInCheck.IsChecked(m_launch_at_signin || tsip_win32::WindowsTrayManager::IsLaunchAtSignInEnabled());
+
+	// About Section
+	TextBlock aboutHeader;
+	aboutHeader.Text(L"About CWS Softphone");
+	aboutHeader.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+	aboutHeader.Margin(Thickness{0, 6, 0, 0});
+
+	TextBlock aboutText;
+	aboutText.FontSize(11);
+	aboutText.Opacity(0.78);
+	aboutText.TextWrapping(TextWrapping::Wrap);
+	aboutText.Text(L"CWS Softphone v0.5.1 (x64)\nBased on the tSIP project with baresip/re/rem and OpenSSL.\nSee LICENSE.txt and THIRD_PARTY_NOTICES.txt for attribution and third-party licenses.");
+
 	panel.Children().Append(acctHeader);
 	panel.Children().Append(serverPortGrid);
 	panel.Children().Append(transportBox);
@@ -1576,22 +1928,33 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	panel.Children().Append(displayNameBox);
 	panel.Children().Append(passBox);
 	panel.Children().Append(credRow);
+	panel.Children().Append(vmHeader);
+	panel.Children().Append(vmDialBox);
+	panel.Children().Append(mwiEnabledCheck);
+	panel.Children().Append(mwiMailboxBox);
+	panel.Children().Append(mwiNotifyCheck);
+	panel.Children().Append(mwiStatusSettingsText);
 	panel.Children().Append(audioHeader);
 	panel.Children().Append(micBox);
 	panel.Children().Append(speakerBox);
+	panel.Children().Append(ringtoneDevBox);
 	panel.Children().Append(audioFallbackCheck);
 	panel.Children().Append(audioSummaryText);
 	panel.Children().Append(audioBtnRow);
 	panel.Children().Append(soundHeader);
+	panel.Children().Append(callVolLabel);
+	panel.Children().Append(callVolSlider);
 	panel.Children().Append(ringtoneCheck);
 	panel.Children().Append(ringtoneVolLabel);
 	panel.Children().Append(ringtoneVolSlider);
-	panel.Children().Append(ringtoneDevBox);
 	panel.Children().Append(keypadCheck);
 	panel.Children().Append(ringbackCheck);
 	panel.Children().Append(desktopNotifCheck);
 	panel.Children().Append(soundTestRow);
 	panel.Children().Append(notifStatusText);
+	panel.Children().Append(coDirHeader);
+	panel.Children().Append(companyCsvBox);
+	panel.Children().Append(browseCompanyCsvBtn);
 	panel.Children().Append(blfHeader);
 	panel.Children().Append(blfNoteText);
 	panel.Children().Append(cfgHeader);
@@ -1599,6 +1962,17 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	panel.Children().Append(cfgRow1);
 	panel.Children().Append(cfgRow2);
 	panel.Children().Append(cfgStatusText);
+	panel.Children().Append(diagHeader);
+	panel.Children().Append(verboseTraceCheck);
+	panel.Children().Append(diagSummaryText);
+	panel.Children().Append(diagBtnRow);
+	panel.Children().Append(diagActionStatus);
+	panel.Children().Append(generalHeader);
+	panel.Children().Append(closeBehaviorBox);
+	panel.Children().Append(startMinCheck);
+	panel.Children().Append(launchSignInCheck);
+	panel.Children().Append(aboutHeader);
+	panel.Children().Append(aboutText);
 
 	ScrollViewer scroll;
 	scroll.MaxHeight(500);
@@ -1606,9 +1980,10 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 
 	auto applyDraftSettings = [weak, serverBox, portBox, transportBox, mediaEncBox, tlsCaFileBox,
 	                           proxyBox, userBox, authUserBox, displayNameBox, passBox,
-	                           readAudioSelection, audioFallbackCheck, ringtoneDevBox,
-	                           ringtoneCheck, ringtoneVolSlider, keypadCheck, ringbackCheck,
-	                           desktopNotifCheck](
+	                           vmDialBox, mwiEnabledCheck, mwiMailboxBox, mwiNotifyCheck,
+	                           companyCsvBox, readAudioSelection, audioFallbackCheck, ringtoneDevBox,
+	                           callVolSlider, ringtoneCheck, ringtoneVolSlider, keypadCheck, ringbackCheck,
+	                           desktopNotifCheck, closeBehaviorBox, startMinCheck, launchSignInCheck](
 	                              ContentDialogButtonClickEventArgs const &) -> bool {
 		auto strong = weak.get();
 		if (!strong)
@@ -1652,9 +2027,35 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 
 		strong->m_ringtone_enabled = ringtoneCheck.IsChecked() ? ringtoneCheck.IsChecked().Value() : true;
 		strong->m_ringtone_volume = tsip_win32::ClampVolumePercent(static_cast<int>(ringtoneVolSlider.Value()));
+		strong->m_call_volume = tsip_win32::ClampVolumePercent(static_cast<int>(callVolSlider.Value()));
+		strong->m_controller.SetSpeakerVolume(strong->m_call_volume);
+		strong->CallVolumeSlider().Value(static_cast<double>(strong->m_call_volume));
+		strong->CallVolumeText().Text(to_hstr(std::to_string(strong->m_call_volume) + "%"));
 		strong->m_keypad_sounds_enabled = keypadCheck.IsChecked() ? keypadCheck.IsChecked().Value() : true;
 		strong->m_ringback_enabled = ringbackCheck.IsChecked() ? ringbackCheck.IsChecked().Value() : true;
 		strong->m_desktop_notifications_enabled = desktopNotifCheck.IsChecked() ? desktopNotifCheck.IsChecked().Value() : true;
+
+		std::string newVm = trim_ascii(to_utf8(vmDialBox.Text()));
+		strong->m_voicemail_dial = newVm.empty() ? "*97" : newVm;
+		strong->m_mwi_enabled = mwiEnabledCheck.IsChecked() ? mwiEnabledCheck.IsChecked().Value() : true;
+		strong->m_mwi_mailbox = trim_ascii(to_utf8(mwiMailboxBox.Text()));
+		strong->m_mwi_notify_enabled = mwiNotifyCheck.IsChecked() ? mwiNotifyCheck.IsChecked().Value() : true;
+		strong->UpdateVoicemailUi();
+		if (strong->m_controller.IsConnectedOrStarting()) {
+			strong->m_controller.SetMwiConfig(0, strong->m_mwi_enabled, strong->m_mwi_mailbox);
+		}
+
+		const std::string newCoCsv = trim_ascii(to_utf8(companyCsvBox.Text()));
+		const bool coCsvChanged = (newCoCsv != strong->m_company_csv_path);
+		strong->m_company_csv_path = newCoCsv;
+
+		strong->m_close_to_tray = (closeBehaviorBox.SelectedIndex() == 0);
+		strong->m_start_minimized_to_tray = startMinCheck.IsChecked() ? startMinCheck.IsChecked().Value() : false;
+		strong->m_launch_at_signin = launchSignInCheck.IsChecked() ? launchSignInCheck.IsChecked().Value() : false;
+		std::string regErr;
+		if (!tsip_win32::WindowsTrayManager::SetLaunchAtSignIn(strong->m_launch_at_signin, &regErr)) {
+			strong->AppendDiagLog("[SYS] Failed updating Windows sign-in startup key: " + regErr);
+		}
 
 		if (auto item = ringtoneDevBox.SelectedItem().try_as<ComboBoxItem>()) {
 			std::string tag = to_utf8(unbox_value<hstring>(item.Tag()));
@@ -1680,6 +2081,9 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 		strong->SyncSoundState();
 
 		strong->SaveSettings();
+		if (coCsvChanged) {
+			strong->RefreshCompanyDirectoryAsync(true);
+		}
 		return true;
 	};
 
@@ -1697,7 +2101,7 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 		if (!strong)
 			return;
 		std::wstring outPath;
-		if (!strong->ShowSaveJsonFileDialog(L"tsip_blf_layout.json", outPath))
+		if (!strong->ShowSaveJsonFileDialog(L"cws_sidecar_layout.json", outPath))
 			return;
 		std::string json = tsip_winui_cfg::ExportBlfLayoutJson(strong->m_sidecar, strong->m_blf_click_mode);
 		std::ofstream ofs(std::filesystem::path(outPath), std::ios::binary | std::ios::trunc);
@@ -1712,14 +2116,15 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	});
 
 	exportFullBtn.Click([weak, serverBox, portBox, transportBox, mediaEncBox, proxyBox, userBox, authUserBox,
-	                     displayNameBox, ringtoneCheck, ringtoneVolSlider, keypadCheck,
+	                     displayNameBox, vmDialBox, mwiEnabledCheck, mwiMailboxBox, mwiNotifyCheck,
+	                     callVolSlider, ringtoneCheck, ringtoneVolSlider, keypadCheck,
 	                     ringbackCheck, desktopNotifCheck, cfgStatusText](
 	                        IInspectable const &, RoutedEventArgs const &) {
 		auto strong = weak.get();
 		if (!strong)
 			return;
 		std::wstring outPath;
-		if (!strong->ShowSaveJsonFileDialog(L"tsip_full_config.json", outPath))
+		if (!strong->ShowSaveJsonFileDialog(L"cws_full_config.json", outPath))
 			return;
 		tsip_winui_cfg::FullExportConfig cfg;
 		cfg.account.server = trim_ascii(to_utf8(serverBox.Text()));
@@ -1733,10 +2138,16 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 		cfg.account.user = trim_ascii(to_utf8(userBox.Text()));
 		cfg.account.auth_user = trim_ascii(to_utf8(authUserBox.Text()));
 		cfg.account.display_name = trim_ascii(to_utf8(displayNameBox.Text()));
+		cfg.account.voicemail_dial = trim_ascii(to_utf8(vmDialBox.Text()));
+		if (cfg.account.voicemail_dial.empty()) cfg.account.voicemail_dial = "*97";
+		cfg.account.mwi_enabled = mwiEnabledCheck.IsChecked() ? mwiEnabledCheck.IsChecked().Value() : true;
+		cfg.account.mwi_mailbox = trim_ascii(to_utf8(mwiMailboxBox.Text()));
+		cfg.account.mwi_notify_enabled = mwiNotifyCheck.IsChecked() ? mwiNotifyCheck.IsChecked().Value() : true;
 		cfg.ui.theme_mode = strong->m_theme_mode;
 		cfg.ui.blf_click_mode = strong->m_blf_click_mode;
 		cfg.sounds.ringtone_enabled = ringtoneCheck.IsChecked() ? ringtoneCheck.IsChecked().Value() : true;
 		cfg.sounds.ringtone_volume = tsip_win32::ClampVolumePercent(static_cast<int>(ringtoneVolSlider.Value()));
+		cfg.sounds.call_volume = tsip_win32::ClampVolumePercent(static_cast<int>(callVolSlider.Value()));
 		cfg.sounds.keypad_sounds_enabled = keypadCheck.IsChecked() ? keypadCheck.IsChecked().Value() : true;
 		cfg.sounds.ringback_enabled = ringbackCheck.IsChecked() ? ringbackCheck.IsChecked().Value() : true;
 		cfg.sounds.desktop_notifications_enabled = desktopNotifCheck.IsChecked() ? desktopNotifCheck.IsChecked().Value() : true;
@@ -1861,6 +2272,65 @@ void MainWindow::OnSettingsClick(IInspectable const &, RoutedEventArgs const &) 
 	dlg.ShowAsync();
 }
 
+bool MainWindow::HasEstablishedActiveCall() const {
+	if (m_current_call_uid == 0)
+		return false;
+	auto it = m_calls.find(m_current_call_uid);
+	return (it != m_calls.end() && it->second.state == TSIP_CALL_ESTABLISHED);
+}
+
+bool MainWindow::SendInCallDtmf(char digit) {
+	if (!HasEstablishedActiveCall())
+		return false;
+	if (m_sound_logic.ShouldPlayKeypadTone(digit)) {
+		m_sound_mgr.PlayKeypadTone(digit);
+	}
+	if (m_controller.SendDtmf(m_current_call_uid, digit) == 0) {
+		// Never display, log, or persist DTMF / PIN digits.
+		FooterLogText().Text(L"DTMF tone sent.");
+		return true;
+	}
+	return false;
+}
+
+void MainWindow::OnRootPreviewKeyDown(IInspectable const &, KeyRoutedEventArgs const &e) {
+	if (!HasEstablishedActiveCall())
+		return;
+
+	const bool isRepeat = e.KeyStatus().WasKeyDown;
+	bool modalOpen = false;
+	bool nonDialTextFocused = false;
+	if (auto xamlRoot = RootGrid().XamlRoot()) {
+		modalOpen = (Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(xamlRoot).Size() > 0);
+		if (auto focused = Input::FocusManager::GetFocusedElement(xamlRoot)) {
+			if (auto tb = focused.try_as<TextBox>()) {
+				if (tb != DialBox()) {
+					nonDialTextFocused = true;
+				}
+			} else if (focused.try_as<PasswordBox>() ||
+			           focused.try_as<RichEditBox>() ||
+			           focused.try_as<AutoSuggestBox>()) {
+				nonDialTextFocused = true;
+			}
+		}
+	}
+
+	if (!tsip_winui_dial::ShouldCaptureKeyboardDtmf(true, isRepeat, modalOpen, nonDialTextFocused))
+		return;
+
+	const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+	const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+	const char digit = tsip_winui_dial::MapVirtualKeyToDtmf(
+	    static_cast<uint32_t>(e.Key()), shiftDown, ctrlDown, altDown);
+	if (digit == '\0')
+		return;
+
+	if (SendInCallDtmf(digit)) {
+		e.Handled(true);
+	}
+}
+
 void MainWindow::OnDialBoxKeyDown(IInspectable const &, KeyRoutedEventArgs const &e) {
 	if (e.Key() == Windows::System::VirtualKey::Enter) {
 		OnCallClick(nullptr, nullptr);
@@ -1882,21 +2352,18 @@ void MainWindow::OnClearDialClick(IInspectable const &, RoutedEventArgs const &)
 void MainWindow::OnDigitClick(IInspectable const &sender, RoutedEventArgs const &) {
 	auto btn = sender.as<Button>();
 	hstring digit = unbox_value<hstring>(btn.Tag());
-	DialBox().Text(DialBox().Text() + digit);
-
 	std::string d = to_utf8(digit);
-	if (!d.empty() && m_sound_logic.ShouldPlayKeypadTone(d[0])) {
-		m_sound_mgr.PlayKeypadTone(d[0]);
+	if (d.empty())
+		return;
+
+	if (HasEstablishedActiveCall()) {
+		SendInCallDtmf(d[0]);
+		return;
 	}
 
-	if (m_current_call_uid != 0) {
-		auto it = m_calls.find(m_current_call_uid);
-		if (it != m_calls.end() &&
-		    (it->second.state == TSIP_CALL_ESTABLISHED || it->second.state == TSIP_CALL_PROGRESS)) {
-			if (!d.empty() && m_controller.SendDtmf(m_current_call_uid, d[0]) == 0) {
-				FooterLogText().Text(to_hstr("DTMF sent: " + d));
-			}
-		}
+	DialBox().Text(DialBox().Text() + digit);
+	if (m_sound_logic.ShouldPlayKeypadTone(d[0])) {
+		m_sound_mgr.PlayKeypadTone(d[0]);
 	}
 }
 
@@ -1920,6 +2387,9 @@ void MainWindow::OnCallClick(IInspectable const &, RoutedEventArgs const &) {
 	int err = m_controller.Dial(0, target, uid);
 	if (err == 0) {
 		m_current_call_uid = uid;
+		if (uid != 0) {
+			m_call_dialed_targets[uid] = target;
+		}
 		FooterLogText().Text(to_hstr("Dialing " + target + "..."));
 	} else {
 		FooterLogText().Text(to_hstr("Dial failed (err=" + std::to_string(err) + ")"));
@@ -2259,26 +2729,165 @@ void MainWindow::SetWorkspaceExpanded(bool expanded) {
 	}
 }
 
-void MainWindow::OnCopyLogClick(IInspectable const &, RoutedEventArgs const &) {
-	Windows::ApplicationModel::DataTransfer::DataPackage pkg;
-	pkg.SetText(DiagLogBox().Text());
-	Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(pkg);
-	FooterLogText().Text(L"Diagnostics log copied to clipboard.");
+void MainWindow::OnVoicemailClick(IInspectable const &, RoutedEventArgs const &) {
+	const std::string target = trim_ascii(m_voicemail_dial).empty() ? "*97" : trim_ascii(m_voicemail_dial);
+	DialFromDirectory(target, "Voicemail");
 }
 
-void MainWindow::OnClearLogClick(IInspectable const &, RoutedEventArgs const &) {
-	DiagLogBox().Text(L"");
-	FooterLogText().Text(L"Diagnostics log cleared.");
+void MainWindow::OnCallVolumeChanged(IInspectable const &, Controls::Primitives::RangeBaseValueChangedEventArgs const &e) {
+	if (m_initializing)
+		return;
+	int vol = tsip_win32::ClampVolumePercent(static_cast<int>(std::lround(e.NewValue())));
+	m_call_volume = vol;
+	CallVolumeText().Text(to_hstr(std::to_string(vol) + "%"));
+	m_controller.SetSpeakerVolume(vol);
+	SaveSettings();
 }
 
-void MainWindow::OnVerboseSipTraceClick(IInspectable const &, RoutedEventArgs const &) {
-	auto checked = VerboseSipTraceCheck().IsChecked();
-	m_verbose_sip_trace = (checked && checked.Value());
+void MainWindow::UpdateVoicemailUi() {
+	const int badgeCount = tsip_win32::MwiNotificationTracker::BadgeCount(m_mwi_supported, m_mwi_new);
+	if (badgeCount > 0) {
+		VoicemailCountText().Text(to_hstr(std::to_string(badgeCount)));
+		VoicemailBadge().Visibility(Visibility::Visible);
+	} else {
+		VoicemailBadge().Visibility(Visibility::Collapsed);
+	}
+	std::string tip = "Dial Voicemail (" + (m_voicemail_dial.empty() ? std::string("*97") : m_voicemail_dial) + ")";
+	if (m_mwi_supported) {
+		tip += " — " + std::to_string(m_mwi_new) + " new, " + std::to_string(m_mwi_old) + " old";
+	} else {
+		tip += " — MWI status unknown";
+	}
+	ToolTipService::SetToolTip(VoicemailBtn(), box_value(to_hstr(tip)));
+}
+
+void MainWindow::SetVerboseSipTrace(bool enabled) {
+	m_verbose_sip_trace = enabled;
 	SaveSettings();
 	if (m_controller.IsConnectedOrStarting()) {
 		m_controller.SetSipTrace(m_verbose_sip_trace);
 	}
-	AppendDiagLog(std::string("[DIAG] Verbose SIP tracing ") + (m_verbose_sip_trace ? "enabled" : "disabled"));
+	if (m_verbose_sip_trace) {
+		if (!m_diag_auto_off_timer) {
+			m_diag_auto_off_timer = DispatcherTimer();
+			m_diag_auto_off_timer.Interval(std::chrono::minutes(15));
+			auto weak = get_weak();
+			m_diag_auto_off_timer.Tick([weak](auto &&, auto &&) {
+				if (auto strong = weak.get()) {
+					strong->SetVerboseSipTrace(false);
+					strong->AppendDiagLog("[DIAG] Verbose SIP tracing automatically disabled after 15 minutes.");
+				}
+			});
+		}
+		m_diag_auto_off_timer.Start();
+	} else if (m_diag_auto_off_timer) {
+		m_diag_auto_off_timer.Stop();
+	}
+	AppendDiagLog(std::string("[DIAG] Verbose SIP tracing ") + (m_verbose_sip_trace ? "enabled (15m auto-off)" : "disabled"));
+}
+
+std::string MainWindow::BuildSanitizedDiagnosticsText() const {
+	std::ostringstream oss;
+	oss << "=== CWS Softphone v0.5.1 Diagnostics (Sanitized) ===\n";
+	oss << "Registration: " << m_last_reg_summary << "\n";
+	oss << "Account: " << (m_user.empty() ? "(none)" : m_user) << "@" << (m_server.empty() ? "(none)" : m_server)
+	    << ":" << m_port << " (" << (m_transport == TSIP_TRANSPORT_TLS ? "TLS" : (m_transport == TSIP_TRANSPORT_TCP ? "TCP" : "UDP")) << ")\n";
+	oss << "MWI: " << m_mwi_status_text << "\n";
+	oss << "Audio Devices:\n";
+	oss << "  Input (Mic): " << (m_mic_name.empty() ? "Windows Default" : m_mic_name)
+	    << (m_runtime_mic_error.empty() ? "" : (" [ERR: " + m_runtime_mic_error + "]")) << "\n";
+	oss << "  Call Output (Speaker): " << (m_speaker_name.empty() ? "Windows Default" : m_speaker_name)
+	    << " (Vol " << m_call_volume << "%)"
+	    << (m_runtime_speaker_error.empty() ? "" : (" [ERR: " + m_runtime_speaker_error + "]")) << "\n";
+	oss << "  Ringtone/Notification Output: " << (m_ringtone_device_name.empty() ? "Windows Default" : m_ringtone_device_name)
+	    << " (Vol " << m_ringtone_volume << "%)\n";
+	oss << "RTP: " << m_last_rtp_summary << "\n";
+	oss << "Network: " << (m_is_registered ? "Registered / Online" : (m_controller.IsConnectedOrStarting() ? "Connecting / Active" : "Idle / Disconnected")) << "\n";
+	oss << "\n--- Recent Sanitized Log (" << m_diag_lines.size() << " lines) ---\n";
+	for (const auto &line : m_diag_lines) {
+		oss << tsip_winui_sec::RedactSensitiveLogText(line) << "\n";
+	}
+	return tsip_winui_sec::RedactSensitiveLogText(oss.str());
+}
+
+void MainWindow::OpenDiagnosticExportDialog() {
+	std::wstring outPath;
+	if (!ShowSaveFileDialog(L"cws_softphone_diagnostics.txt", L"Text Files (*.txt)", L"*.txt", outPath))
+		return;
+	std::string text = BuildSanitizedDiagnosticsText();
+	std::string err;
+	if (tsip_win32::WindowsCredentialStore::WriteFileAtomic(std::filesystem::path(outPath), text, &err)) {
+		FooterLogText().Text(L"Sanitized diagnostic bundle exported.");
+	} else {
+		FooterLogText().Text(to_hstr("Export failed: " + err));
+	}
+}
+
+void MainWindow::OpenLogFolder() {
+	std::filesystem::path dir = get_log_dir_path();
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	ShellExecuteW(nullptr, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::OnContactsSourceFilterChanged(IInspectable const &, Controls::SelectionChangedEventArgs const &) {
+	if (m_initializing)
+		return;
+	int idx = ContactsSourceFilterBox().SelectedIndex();
+	if (idx == 1)
+		m_contacts_source_filter = tsip_winui_dir::ContactSourceFilter::PersonalOnly;
+	else if (idx == 2)
+		m_contacts_source_filter = tsip_winui_dir::ContactSourceFilter::CompanyOnly;
+	else
+		m_contacts_source_filter = tsip_winui_dir::ContactSourceFilter::All;
+	RebuildContactsList();
+}
+
+void MainWindow::OnRefreshCompanyContactsClick(IInspectable const &, RoutedEventArgs const &) {
+	RefreshCompanyDirectoryAsync(true);
+}
+
+void MainWindow::RefreshCompanyDirectoryAsync(bool user_initiated) {
+	if (m_company_refresh_inflight.exchange(true)) {
+		return;
+	}
+	const std::string csvPath = m_company_csv_path;
+	const std::filesystem::path cachePath = get_company_cache_path();
+	auto dq = DispatcherQueue();
+	auto alive = m_ui_alive;
+	auto weak = get_weak();
+
+	std::thread([csvPath, cachePath, user_initiated, dq, alive, weak]() {
+		auto store = std::make_shared<tsip_winui_dir::CompanyDirectoryStore>();
+		std::string cacheErr;
+		if (!cachePath.empty()) {
+			store->LoadCache(cachePath, cacheErr);
+		}
+		bool ok = store->Refresh(csvPath, cachePath);
+		if (!alive->load(std::memory_order_acquire) || !dq)
+			return;
+		dq.TryEnqueue([alive, weak, store, ok, user_initiated]() {
+			if (!alive->load(std::memory_order_acquire))
+				return;
+			auto strong = weak.get();
+			if (!strong)
+				return;
+			strong->m_company_dir = std::move(*store);
+			strong->m_company_refresh_inflight.store(false);
+			strong->RebuildContactsList();
+			strong->RebuildHistoryList();
+			const auto &st = strong->m_company_dir.Status();
+			if (user_initiated) {
+				if (st.source_path.empty()) {
+					strong->FooterLogText().Text(L"Company Contacts CSV path is not configured in Settings.");
+				} else if (ok) {
+					strong->FooterLogText().Text(to_hstr("Loaded " + std::to_string(st.count) + " company contact(s)."));
+				} else {
+					strong->FooterLogText().Text(to_hstr(st.last_error + (st.count > 0 ? " (using cached contacts)" : "")));
+				}
+			}
+		});
+	}).detach();
 }
 
 tsip_winui_cfg::BlfSidecarLayout &MainWindow::ActiveSidecarLayout() {
@@ -2356,7 +2965,7 @@ void MainWindow::OnSidecarSaveClick(IInspectable const &, RoutedEventArgs const 
 		ConnectWithCurrentConfig(m_session_password);
 	} else {
 		AppendDiagLog("[BLF] Sidecar layout saved (subscriptions unchanged).");
-		FooterLogText().Text(L"Saved BLF sidecar layout and locked keys.");
+		FooterLogText().Text(L"Saved Sidecar layout and locked keys.");
 	}
 }
 
@@ -2380,10 +2989,12 @@ void MainWindow::ExecuteBlfKeyAction(const tsip_winui_cfg::BlfSidecarKey &key) {
 	}
 	auto it = m_calls.find(m_current_call_uid);
 	const bool inEstablished = (it != m_calls.end() && it->second.state == TSIP_CALL_ESTABLISHED);
-	if (!inEstablished || key.click_action == tsip_winui_cfg::BlfClickAction::DialOnly) {
+	if (!inEstablished || key.key_type == tsip_winui_cfg::SidecarKeyType::SpeedDial ||
+	    key.click_action == tsip_winui_cfg::BlfClickAction::DialOnly) {
 		uint32_t uid = 0;
 		if (m_controller.Dial(0, key.extension, uid) == 0 && uid != 0) {
 			m_current_call_uid = uid;
+			m_call_dialed_targets[uid] = key.extension;
 		}
 		FooterLogText().Text(to_hstr("Calling " + key.display_name + " (" + key.extension + ")..."));
 		return;
@@ -2423,18 +3034,31 @@ void MainWindow::OpenEditKeyDialog(int row, int col) {
 	StackPanel p;
 	p.Spacing(10);
 
+	ComboBox typeBox;
+	typeBox.Header(box_value(L"Key Type"));
+	typeBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+	typeBox.Items().Append(box_value(L"BLF (Monitored Presence)"));
+	typeBox.Items().Append(box_value(L"Speed Dial (No Subscription)"));
+	const int initTypeIdx = (hasExisting && existing->key_type == tsip_winui_cfg::SidecarKeyType::SpeedDial) ? 1 : 0;
+	typeBox.SelectedIndex(initTypeIdx);
+
 	TextBox nameBox;
 	nameBox.Header(box_value(L"Display Name"));
-	nameBox.PlaceholderText(L"e.g. Chris or Park 1");
+	nameBox.PlaceholderText(L"e.g. Chris, Park 1, or Main Office");
 	nameBox.Text(hasExisting ? to_hstr(existing->display_name) : L"");
 
 	TextBox extBox;
-	extBox.Header(box_value(L"Extension or SIP URI"));
-	extBox.PlaceholderText(L"e.g. 105 or 701");
+	extBox.Header(box_value(L"Extension, Number, or SIP URI"));
+	extBox.PlaceholderText(L"e.g. 105, 701, *97, or 6305550100");
 	extBox.Text(hasExisting ? to_hstr(existing->extension) : L"");
 
+	TextBox descBox;
+	descBox.Header(box_value(L"Optional Description"));
+	descBox.PlaceholderText(L"e.g. Reception / Front Desk");
+	descBox.Text(hasExisting ? to_hstr(existing->description) : L"");
+
 	ComboBox actionBox;
-	actionBox.Header(box_value(L"In-Call Click Behavior"));
+	actionBox.Header(box_value(L"In-Call Click Behavior (BLF)"));
 	actionBox.HorizontalAlignment(HorizontalAlignment::Stretch);
 	actionBox.Items().Append(box_value(L"Use Toolbar In-Call Mode"));
 	actionBox.Items().Append(box_value(L"Always Dial New Call"));
@@ -2442,6 +3066,10 @@ void MainWindow::OpenEditKeyDialog(int row, int col) {
 	actionBox.Items().Append(box_value(L"Always Attended Consult"));
 	int initActionIdx = hasExisting ? static_cast<int>(existing->click_action) : 0;
 	actionBox.SelectedIndex((initActionIdx >= 0 && initActionIdx <= 3) ? initActionIdx : 0);
+	actionBox.IsEnabled(initTypeIdx == 0);
+	typeBox.SelectionChanged([typeBox, actionBox](IInspectable const &, Controls::SelectionChangedEventArgs const &) {
+		actionBox.IsEnabled(typeBox.SelectedIndex() == 0);
+	});
 
 	TextBlock errText;
 	errText.Foreground(SolidColorBrush(make_color(218, 54, 51)));
@@ -2449,14 +3077,16 @@ void MainWindow::OpenEditKeyDialog(int row, int col) {
 	errText.FontSize(12);
 	errText.Visibility(Visibility::Collapsed);
 
+	p.Children().Append(typeBox);
 	p.Children().Append(nameBox);
 	p.Children().Append(extBox);
+	p.Children().Append(descBox);
 	p.Children().Append(actionBox);
 	p.Children().Append(errText);
 
 	ContentDialog dlg;
 	dlg.XamlRoot(RootGrid().XamlRoot());
-	dlg.Title(box_value(hasExisting ? L"Edit BLF Key" : L"Add BLF Key"));
+	dlg.Title(box_value(hasExisting ? L"Edit Sidecar Key" : L"Add Sidecar Key"));
 	dlg.Content(p);
 	dlg.PrimaryButtonText(L"Save Key");
 	if (hasExisting) {
@@ -2465,18 +3095,22 @@ void MainWindow::OpenEditKeyDialog(int row, int col) {
 	dlg.CloseButtonText(L"Cancel");
 	dlg.DefaultButton(ContentDialogButton::Primary);
 
-	dlg.PrimaryButtonClick([weak, row, col, nameBox, extBox, actionBox, errText](
+	dlg.PrimaryButtonClick([weak, row, col, typeBox, nameBox, extBox, descBox, actionBox, errText](
 	                           ContentDialog const &, ContentDialogButtonClickEventArgs const &args) {
 		auto strong = weak.get();
 		if (!strong || !strong->m_sidecar_editing)
 			return;
 
+		const auto ktype = (typeBox.SelectedIndex() == 1)
+		                       ? tsip_winui_cfg::SidecarKeyType::SpeedDial
+		                       : tsip_winui_cfg::SidecarKeyType::Blf;
 		auto act = static_cast<tsip_winui_cfg::BlfClickAction>(
 		    (actionBox.SelectedIndex() >= 0 && actionBox.SelectedIndex() <= 3) ? actionBox.SelectedIndex() : 0);
 
 		std::string err;
 		if (!tsip_winui_cfg::SetKeyAt(strong->m_sidecar_draft, row, col,
-		                              to_utf8(extBox.Text()), to_utf8(nameBox.Text()), act, err)) {
+		                              to_utf8(extBox.Text()), to_utf8(nameBox.Text()), act, err,
+		                              ktype, to_utf8(descBox.Text()))) {
 			errText.Text(to_hstr(err));
 			errText.Visibility(Visibility::Visible);
 			args.Cancel(true);
@@ -2713,10 +3347,24 @@ void MainWindow::RebuildSidecarGrid() {
 			accentBar.VerticalAlignment(VerticalAlignment::Stretch);
 			accentBar.Margin(Thickness{0, 2, 0, 2});
 
-			Shapes::Ellipse dot;
-			dot.Width(10);
-			dot.Height(10);
-			dot.VerticalAlignment(VerticalAlignment::Center);
+			const bool isSpeedDial = (k->key_type == tsip_winui_cfg::SidecarKeyType::SpeedDial);
+			Shapes::Ellipse dot{nullptr};
+			FrameworkElement indicatorEl{nullptr};
+			if (isSpeedDial) {
+				FontIcon sdIcon;
+				sdIcon.Glyph(L"\xE717");
+				sdIcon.FontSize(11);
+				sdIcon.Foreground(SolidColorBrush(make_color(46, 168, 230)));
+				sdIcon.VerticalAlignment(VerticalAlignment::Center);
+				accentBar.Background(SolidColorBrush(make_color(46, 168, 230)));
+				indicatorEl = sdIcon;
+			} else {
+				dot = Shapes::Ellipse();
+				dot.Width(10);
+				dot.Height(10);
+				dot.VerticalAlignment(VerticalAlignment::Center);
+				indicatorEl = dot;
+			}
 
 			StackPanel textPanel;
 			textPanel.VerticalAlignment(VerticalAlignment::Center);
@@ -2761,11 +3409,14 @@ void MainWindow::RebuildSidecarGrid() {
 			textPanel.Children().Append(sub);
 
 			Grid::SetColumn(accentBar, 0);
-			Grid::SetColumn(dot, 1);
+			Grid::SetColumn(indicatorEl, 1);
 			Grid::SetColumn(textPanel, 2);
 			rootCardGrid.Children().Append(accentBar);
-			rootCardGrid.Children().Append(dot);
+			rootCardGrid.Children().Append(indicatorEl);
 			rootCardGrid.Children().Append(textPanel);
+			if (isSpeedDial) {
+				sub.Text(k->description.empty() ? L"Speed Dial" : to_hstr(k->description));
+			}
 
 			if (m_sidecar_editing) {
 				FontIcon grip;
@@ -2848,14 +3499,16 @@ void MainWindow::RebuildSidecarGrid() {
 				grid.Children().Append(btn);
 			}
 
-			SidecarTileRefs refs;
-			refs.key_id = k->id;
-			refs.norm_ext = to_lower_ascii(trim_ascii(k->extension));
-			refs.accent_bar = accentBar;
-			refs.dot = dot;
-			refs.sub_text = sub;
-			m_sidecar_tiles.push_back(refs);
-			UpdateSidecarTileVisual(m_sidecar_tiles.back());
+			if (!isSpeedDial) {
+				SidecarTileRefs refs;
+				refs.key_id = k->id;
+				refs.norm_ext = to_lower_ascii(trim_ascii(k->extension));
+				refs.accent_bar = accentBar;
+				refs.dot = dot;
+				refs.sub_text = sub;
+				m_sidecar_tiles.push_back(refs);
+				UpdateSidecarTileVisual(m_sidecar_tiles.back());
+			}
 		}
 	}
 
@@ -2988,7 +3641,7 @@ void MainWindow::UpdateCallControls() {
 		if (m_call_timer.IsEnabled()) {
 			m_call_timer.Stop();
 		}
-		RtpDiagText().Text(L"RTP: No active media");
+		m_last_rtp_summary = "No active media";
 	}
 
 	auto it = m_calls.find(m_current_call_uid);
@@ -3073,24 +3726,26 @@ void MainWindow::UpdateCallControls() {
 }
 
 void MainWindow::AppendDiagLog(const std::string &line) {
-	m_controller.LogFileAsync(line);
-	std::wstring cur = DiagLogBox().Text().c_str();
-	if (cur.size() > 16000) {
-		cur = cur.substr(cur.size() - 8000);
+	std::string safe = tsip_winui_sec::RedactSensitiveLogText(line);
+	m_controller.LogFileAsync(safe);
+	m_diag_lines.push_back(std::move(safe));
+	while (m_diag_lines.size() > 400) {
+		m_diag_lines.pop_front();
 	}
-	std::wstring add = to_hstr(line).c_str();
-	if (!add.empty() && add.back() != L'\n')
-		add += L"\r\n";
-	hstring updated(cur + add);
-	DiagLogBox().Text(updated);
-	DiagLogBox().Select(static_cast<int32_t>(updated.size()), 0);
 }
 
 void MainWindow::ConnectWithCurrentConfig(const std::string &password) {
 	m_is_registered = false;
 	m_calls.clear();
+	m_call_dialed_targets.clear();
 	m_recorded_call_uids.clear();
 	m_current_call_uid = 0;
+	m_mwi_tracker.Reset();
+	m_mwi_supported = false;
+	m_mwi_new = 0;
+	m_mwi_old = 0;
+	m_mwi_status_text = m_mwi_enabled ? "Subscribing..." : "Disabled";
+	UpdateVoicemailUi();
 	m_sound_logic.ResetAllCalls();
 	SyncSoundState();
 	m_notif_mgr.DismissAllIncomingCalls();
@@ -3109,6 +3764,9 @@ void MainWindow::ConnectWithCurrentConfig(const std::string &password) {
 	ResolveEffectiveAudioConfig(acc.audio_src_mod, acc.audio_src_dev, acc.audio_play_mod, acc.audio_play_dev);
 	acc.log_sip = m_verbose_sip_trace;
 	acc.reg_expires = 60;
+	acc.mwi_enabled = m_mwi_enabled;
+	acc.mwi_mailbox = m_mwi_mailbox;
+	acc.speaker_volume = m_call_volume;
 
 	std::vector<BlfTargetConfig> blfs;
 	m_subscribed_extensions.clear();
@@ -3188,8 +3846,30 @@ bool MainWindow::IsWindowForeground() const {
 	}
 }
 
+void MainWindow::HideToTray() {
+	try {
+		if (auto aw = AppWindow()) {
+			aw.Hide();
+		}
+	} catch (...) {
+	}
+}
+
+void MainWindow::RestoreFromTray() {
+	BringWindowToForeground();
+}
+
+void MainWindow::RequestFullExit() {
+	m_force_exit = true;
+	m_tray_mgr.Shutdown();
+	Close();
+}
+
 void MainWindow::BringWindowToForeground() {
 	try {
+		if (auto aw = AppWindow()) {
+			aw.Show();
+		}
 		HWND hwnd = winrt::Microsoft::UI::GetWindowFromWindowId(AppWindow().Id());
 		if (hwnd) {
 			if (IsIconic(hwnd)) {
@@ -3253,6 +3933,7 @@ void MainWindow::HandleCoreEvent(const tsip_event_t &ev) {
 		switch (ev.data.reg.state) {
 		case TSIP_REG_REGISTER_OK:
 			m_is_registered = true;
+			m_last_reg_summary = "Registered (" + std::to_string(ev.data.reg.sip_code) + " " + ev.data.reg.reason + ")";
 			m_reconnect_policy.OnRegistrationSucceeded();
 			if (m_reconnect_timer)
 				m_reconnect_timer.Stop();
@@ -3260,11 +3941,13 @@ void MainWindow::HandleCoreEvent(const tsip_event_t &ev) {
 			RegStatusText().Text(L"Registered");
 			break;
 		case TSIP_REG_REGISTERING:
+			m_last_reg_summary = "Registering...";
 			RegStatusDot().Fill(SolidColorBrush(make_color(210, 153, 34)));
 			RegStatusText().Text(L"Registering...");
 			break;
 		case TSIP_REG_REGISTER_FAIL:
 			m_is_registered = false;
+			m_last_reg_summary = "Registration failed (SIP " + std::to_string(ev.data.reg.sip_code) + " " + ev.data.reg.reason + ")";
 			RegStatusDot().Fill(SolidColorBrush(make_color(218, 54, 51)));
 			RegStatusText().Text(to_hstr(ev.data.reg.reason[0]
 			                                 ? (std::string("Reg Failed: ") + ev.data.reg.reason)
@@ -3324,17 +4007,60 @@ void MainWindow::HandleCoreEvent(const tsip_event_t &ev) {
 		              " peer=" + ev.data.call.peer +
 		              " reason=" + ev.data.call.reason);
 		if (ev.data.call.state == TSIP_CALL_CLOSED) {
-			if (ev.data.call.reason[0] || ev.data.call.sip_code > 0) {
-				std::string msg = "Call ended";
-				if (ev.data.call.sip_code > 0)
-					msg += " (" + std::to_string(ev.data.call.sip_code) + ")";
-				if (ev.data.call.reason[0])
-					msg += ": " + std::string(ev.data.call.reason);
-				FooterLogText().Text(to_hstr(msg));
+			std::string footerMsg;
+			switch (ev.data.call.disposition) {
+			case TSIP_CALL_DISP_MISSED: {
+				std::string who = ev.data.call.peer_display[0]
+				                      ? std::string(ev.data.call.peer_display)
+				                      : tsip_winui_dir::ExtractDialableTarget(ev.data.call.peer);
+				footerMsg = who.empty() ? "Missed call." : ("Missed call from " + who + ".");
+				break;
+			}
+			case TSIP_CALL_DISP_DECLINED:
+				footerMsg = "Call declined.";
+				break;
+			case TSIP_CALL_DISP_ANSWERED_ELSEWHERE:
+				footerMsg = "Call answered elsewhere.";
+				break;
+			case TSIP_CALL_DISP_OUTBOUND_CANCELED:
+				footerMsg = "Call canceled.";
+				break;
+			case TSIP_CALL_DISP_CALLER_CANCELED:
+				footerMsg = "Call canceled by caller.";
+				break;
+			case TSIP_CALL_DISP_ANSWERED:
+				footerMsg = "Call ended.";
+				break;
+			default: {
+				std::string r = ev.data.call.reason;
+				if (to_lower_ascii(r) == "unknown error")
+					r.clear();
+				if (!r.empty() || ev.data.call.sip_code > 0) {
+					footerMsg = "Call ended";
+					if (ev.data.call.sip_code > 0)
+						footerMsg += " (" + std::to_string(ev.data.call.sip_code) + ")";
+					if (!r.empty())
+						footerMsg += ": " + r;
+				} else {
+					footerMsg = "Call ended.";
+				}
+				break;
+			}
+			}
+			FooterLogText().Text(to_hstr(footerMsg));
+			std::string endedTarget;
+			if (auto dit = m_call_dialed_targets.find(ev.data.call.call_uid); dit != m_call_dialed_targets.end()) {
+				endedTarget = dit->second;
+				m_call_dialed_targets.erase(dit);
 			} else {
-				FooterLogText().Text(L"Call ended.");
+				endedTarget = ev.data.call.peer;
 			}
 			m_calls.erase(ev.data.call.call_uid);
+			if (tsip_winui_dial::ShouldClearDialFieldOnCallClosed(
+			        to_utf8(DialBox().Text()), endedTarget, !m_calls.empty())) {
+				DialBox().Text(L"");
+				m_last_dial_target.clear();
+			}
 			m_sound_logic.OnCallState(ev.data.call.call_uid, TSIP_CALL_CLOSED, NowMs());
 			SyncSoundState();
 			m_notif_mgr.DismissIncomingCall(ev.data.call.call_uid);
@@ -3475,7 +4201,25 @@ void MainWindow::HandleCoreEvent(const tsip_event_t &ev) {
 		}
 		oss << " | Mic=" << (ev.data.diag.tx_audio_active ? "OK" : "DOWN")
 		    << " Spk=" << (ev.data.diag.rx_audio_active ? "OK" : "DOWN");
-		RtpDiagText().Text(to_hstr(oss.str()));
+		m_last_rtp_summary = oss.str();
+		break;
+	}
+
+	case TSIP_EVENT_MWI_STATE: {
+		m_mwi_supported = (ev.data.mwi.supported != 0);
+		m_mwi_new = ev.data.mwi.voice_new;
+		m_mwi_old = ev.data.mwi.voice_old;
+		m_mwi_status_text = ev.data.mwi.status_text[0] ? ev.data.mwi.status_text : (m_mwi_supported ? "Active" : "Unknown / Unsupported");
+		UpdateVoicemailUi();
+		if (m_mwi_tracker.ShouldNotify(m_mwi_notify_enabled && m_desktop_notifications_enabled,
+		                               m_mwi_supported, m_mwi_new)) {
+			const std::string label = !m_mwi_mailbox.empty() ? m_mwi_mailbox : m_user;
+			m_notif_mgr.ShowVoicemailNotification(m_mwi_new, m_mwi_old, label);
+			if (m_ringtone_enabled && m_calls.empty()) {
+				m_sound_mgr.PlayVoicemailAlert(m_ringtone_volume);
+			}
+		}
+		AppendDiagLog("[MWI] " + m_mwi_status_text);
 		break;
 	}
 
@@ -3701,8 +4445,17 @@ void MainWindow::ShowImportConfirmationDialog(const tsip_winui_cfg::ConfigImport
 			strong->BlfInCallModeBox().SelectedIndex(strong->m_blf_click_mode == 1 ? 1 : 0);
 			strong->m_initializing = false;
 
+			strong->m_voicemail_dial = parsed.account.voicemail_dial.empty() ? "*97" : parsed.account.voicemail_dial;
+			strong->m_mwi_enabled = parsed.account.mwi_enabled;
+			strong->m_mwi_mailbox = parsed.account.mwi_mailbox;
+			strong->m_mwi_notify_enabled = parsed.account.mwi_notify_enabled;
+			strong->UpdateVoicemailUi();
 			strong->m_ringtone_enabled = parsed.sounds.ringtone_enabled;
 			strong->m_ringtone_volume = parsed.sounds.ringtone_volume;
+			strong->m_call_volume = parsed.sounds.call_volume;
+			strong->m_controller.SetSpeakerVolume(strong->m_call_volume);
+			strong->CallVolumeSlider().Value(static_cast<double>(strong->m_call_volume));
+			strong->CallVolumeText().Text(to_hstr(std::to_string(strong->m_call_volume) + "%"));
 			strong->m_keypad_sounds_enabled = parsed.sounds.keypad_sounds_enabled;
 			strong->m_ringback_enabled = parsed.sounds.ringback_enabled;
 			strong->m_desktop_notifications_enabled = parsed.sounds.desktop_notifications_enabled;
@@ -3907,6 +4660,9 @@ void MainWindow::DialFromDirectory(const std::string &target, const std::string 
 	int err = m_controller.Dial(0, cleanTarget, uid);
 	if (err == 0) {
 		m_current_call_uid = uid;
+		if (uid != 0) {
+			m_call_dialed_targets[uid] = cleanTarget;
+		}
 		FooterLogText().Text(to_hstr("Dialing " + (label.empty() ? cleanTarget : (label + " (" + cleanTarget + ")")) + "..."));
 	} else {
 		FooterLogText().Text(to_hstr("Dial failed (err=" + std::to_string(err) + ")"));
@@ -3927,16 +4683,48 @@ void MainWindow::RebuildContactsList() {
 	auto panel = ContactsListPanel();
 	panel.Children().Clear();
 
+	const auto &coStatus = m_company_dir.Status();
+	if (coStatus.configured) {
+		std::string stLine = "Company [" + tsip_winui_dir::SyncStateLabel(coStatus.sync_state) + "]: " +
+		                     std::to_string(coStatus.count) + " contact(s)";
+		if (coStatus.last_synced_utc_ms > 0) {
+			stLine += " • Synced " + format_local_timestamp(coStatus.last_synced_utc_ms);
+		}
+		if (!coStatus.last_error.empty() && coStatus.sync_state != tsip_winui_dir::CompanyDirectorySyncState::Current) {
+			stLine += " — " + coStatus.last_error;
+		}
+		CompanyDirStatusText().Text(to_hstr(stLine));
+		CompanyDirStatusText().Visibility(Visibility::Visible);
+	} else {
+		CompanyDirStatusText().Visibility(Visibility::Collapsed);
+	}
+
 	const std::string q = trim_ascii(to_utf8(ContactsSearchBox().Text()));
-	auto matches = m_phonebook.Search(q);
-	if (matches.empty()) {
+	struct ListedContact {
+		const tsip_winui_dir::PhonebookContact *contact;
+		bool is_company;
+	};
+	std::vector<ListedContact> listed;
+	if (m_contacts_source_filter != tsip_winui_dir::ContactSourceFilter::CompanyOnly) {
+		for (const auto *c : m_phonebook.Search(q)) {
+			listed.push_back({c, false});
+		}
+	}
+	if (m_contacts_source_filter != tsip_winui_dir::ContactSourceFilter::PersonalOnly) {
+		for (const auto *c : m_company_dir.Search(q)) {
+			listed.push_back({c, true});
+		}
+	}
+	if (listed.empty()) {
 		ContactsEmptyPanel().Visibility(Visibility::Visible);
 		return;
 	}
 	ContactsEmptyPanel().Visibility(Visibility::Collapsed);
 
 	auto weak = get_weak();
-	for (const auto *c : matches) {
+	for (const auto &entry : listed) {
+		const auto *c = entry.contact;
+		const bool isCompany = entry.is_company;
 		Border card;
 		card.CornerRadius(CornerRadius{6, 6, 6, 6});
 		card.Padding(Thickness{10, 8, 10, 8});
@@ -3995,34 +4783,52 @@ void MainWindow::RebuildContactsList() {
 		}
 
 		const std::string cid = c->id;
-		Button editBtn;
-		editBtn.Content(box_value(L"Edit"));
-		editBtn.FontSize(11);
-		editBtn.Padding(Thickness{8, 3, 8, 3});
-		editBtn.CornerRadius(CornerRadius{5, 5, 5, 5});
-		editBtn.Click([weak, cid](IInspectable const &, RoutedEventArgs const &) {
-			if (auto strong = weak.get()) {
-				strong->OpenContactEditorDialog(cid);
-			}
-		});
+		if (isCompany) {
+			Border badge;
+			badge.CornerRadius(CornerRadius{4, 4, 4, 4});
+			badge.Padding(Thickness{6, 2, 6, 2});
+			badge.Background(SolidColorBrush(make_color(15, 76, 129)));
+			badge.VerticalAlignment(VerticalAlignment::Center);
+			TextBlock badgeTb;
+			badgeTb.Text(L"Company");
+			badgeTb.Foreground(SolidColorBrush(make_color(255, 255, 255)));
+			badgeTb.FontSize(10);
+			badgeTb.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+			badge.Child(badgeTb);
+			Grid::SetColumn(titleStack, 0);
+			Grid::SetColumn(badge, 1);
+			hdrGrid.Children().Append(titleStack);
+			hdrGrid.Children().Append(badge);
+		} else {
+			Button editBtn;
+			editBtn.Content(box_value(L"Edit"));
+			editBtn.FontSize(11);
+			editBtn.Padding(Thickness{8, 3, 8, 3});
+			editBtn.CornerRadius(CornerRadius{5, 5, 5, 5});
+			editBtn.Click([weak, cid](IInspectable const &, RoutedEventArgs const &) {
+				if (auto strong = weak.get()) {
+					strong->OpenContactEditorDialog(cid);
+				}
+			});
 
-		Button delBtn;
-		delBtn.Content(box_value(L"Del"));
-		delBtn.FontSize(11);
-		delBtn.Padding(Thickness{8, 3, 8, 3});
-		delBtn.CornerRadius(CornerRadius{5, 5, 5, 5});
-		delBtn.Click([weak, cid](IInspectable const &, RoutedEventArgs const &) {
-			if (auto strong = weak.get()) {
-				strong->OpenDeleteContactConfirmDialog(cid);
-			}
-		});
+			Button delBtn;
+			delBtn.Content(box_value(L"Del"));
+			delBtn.FontSize(11);
+			delBtn.Padding(Thickness{8, 3, 8, 3});
+			delBtn.CornerRadius(CornerRadius{5, 5, 5, 5});
+			delBtn.Click([weak, cid](IInspectable const &, RoutedEventArgs const &) {
+				if (auto strong = weak.get()) {
+					strong->OpenDeleteContactConfirmDialog(cid);
+				}
+			});
 
-		Grid::SetColumn(titleStack, 0);
-		Grid::SetColumn(editBtn, 1);
-		Grid::SetColumn(delBtn, 2);
-		hdrGrid.Children().Append(titleStack);
-		hdrGrid.Children().Append(editBtn);
-		hdrGrid.Children().Append(delBtn);
+			Grid::SetColumn(titleStack, 0);
+			Grid::SetColumn(editBtn, 1);
+			Grid::SetColumn(delBtn, 2);
+			hdrGrid.Children().Append(titleStack);
+			hdrGrid.Children().Append(editBtn);
+			hdrGrid.Children().Append(delBtn);
+		}
 		rootStack.Children().Append(hdrGrid);
 
 		// Numbers list (Click-to-call, Copy, optional Add to BLF for internal extensions)
@@ -4113,7 +4919,10 @@ void MainWindow::RebuildHistoryList() {
 	else if (fIdx == 3) filter = tsip_winui_dir::CallHistoryFilter::Outgoing;
 
 	const std::string q = trim_ascii(to_utf8(HistorySearchBox().Text()));
-	auto rows = m_history.FilterAndSearch(filter, q, m_phonebook.Contacts());
+	std::vector<tsip_winui_dir::PhonebookContact> combinedContacts = m_phonebook.Contacts();
+	const auto &coContacts = m_company_dir.Contacts();
+	combinedContacts.insert(combinedContacts.end(), coContacts.begin(), coContacts.end());
+	auto rows = m_history.FilterAndSearch(filter, q, combinedContacts);
 	if (rows.empty()) {
 		HistoryEmptyPanel().Visibility(Visibility::Visible);
 		return;

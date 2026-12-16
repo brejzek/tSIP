@@ -52,7 +52,7 @@ std::string WindowsNotificationManager::SettingToString(int setting_val) {
 }
 
 void WindowsNotificationManager::Initialize(winrt::Microsoft::UI::Dispatching::DispatcherQueue dq,
-                                            std::function<void()> on_activate,
+                                            std::function<void(const std::string &action)> on_activate,
                                             std::function<void(const std::string &)> on_log) {
 	m_dq = std::move(dq);
 	m_on_activate = std::move(on_activate);
@@ -75,14 +75,22 @@ void WindowsNotificationManager::Initialize(winrt::Microsoft::UI::Dispatching::D
 		auto alive = m_alive;
 		auto weak_dq = m_dq;
 		auto cb = m_on_activate;
-		m_invoked_token = mgr.NotificationInvoked([alive, weak_dq, cb](auto &&, auto &&) {
+		m_invoked_token = mgr.NotificationInvoked([alive, weak_dq, cb](auto &&, auto &&args) {
 			if (!alive->load(std::memory_order_acquire) || !cb)
 				return;
+			std::string action = "focus";
+			try {
+				std::wstring argW = args.Argument().c_str();
+				if (argW.find(L"action=voicemail") != std::wstring::npos) {
+					action = "voicemail";
+				}
+			} catch (...) {
+			}
 			if (weak_dq) {
-				weak_dq.TryEnqueue([alive, cb]() {
+				weak_dq.TryEnqueue([alive, cb, action]() {
 					if (!alive->load(std::memory_order_acquire) || !cb)
 						return;
-					cb();
+					cb(action);
 				});
 			}
 		});
@@ -144,7 +152,7 @@ bool WindowsNotificationManager::IsNativeAvailable() const {
 
 std::string WindowsNotificationManager::GetStatusSummary() const {
 	if (!m_tracker.IsEnabled()) {
-		return "Disabled in tSIP settings";
+		return "Disabled in CWS Softphone settings";
 	}
 	if (!m_supported) {
 		return "Unsupported on this system (using in-app banner + taskbar flash)";
@@ -208,7 +216,7 @@ bool WindowsNotificationManager::ShowIncomingCall(uint32_t call_uid,
 		builder.SetScenario(AppNotificationScenario::IncomingCall);
 		builder.AddText(L"Incoming Call");
 		builder.AddText(utf8_to_hstring(body));
-		builder.AddText(L"Click to open tSIP");
+		builder.AddText(L"Click to open CWS Softphone");
 		builder.AddArgument(L"action", L"focus");
 		builder.SetTag(utf8_to_hstring(tag));
 		builder.SetGroup(L"incoming_calls");
@@ -253,9 +261,45 @@ void WindowsNotificationManager::DismissAllIncomingCalls() {
 	}
 }
 
+bool WindowsNotificationManager::ShowVoicemailNotification(int new_count, int old_count, const std::string &mailbox_label) {
+	if (!m_tracker.IsEnabled() || !m_supported || !m_registered || new_count <= 0)
+		return false;
+	try {
+		using namespace winrt::Microsoft::Windows::AppNotifications;
+		using namespace winrt::Microsoft::Windows::AppNotifications::Builder;
+
+		auto mgr = AppNotificationManager::Default();
+		if (mgr.Setting() != AppNotificationSetting::Enabled) {
+			return false;
+		}
+
+		std::wstring title = L"New Voicemail";
+		if (!mailbox_label.empty()) {
+			title += L" (" + std::wstring(utf8_to_hstring(mailbox_label).c_str()) + L")";
+		}
+		std::wstring body = std::to_wstring(new_count) + L" new message" + (new_count == 1 ? L"" : L"s");
+		if (old_count > 0) {
+			body += L" (" + std::to_wstring(old_count) + L" saved)";
+		}
+
+		AppNotificationBuilder builder;
+		builder.AddText(title);
+		builder.AddText(body);
+		builder.AddText(L"Click to open CWS Softphone voicemail");
+		builder.AddArgument(L"action", L"voicemail");
+		builder.SetTag(L"mwi_voicemail");
+		builder.SetGroup(L"voicemail");
+
+		mgr.Show(builder.BuildNotification());
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
 bool WindowsNotificationManager::ShowTestNotification(std::string &out_status) {
 	if (!m_tracker.IsEnabled()) {
-		out_status = "Desktop notifications are disabled in tSIP settings.";
+		out_status = "Desktop notifications are disabled in CWS Softphone settings.";
 		return false;
 	}
 	if (!m_supported || !m_registered) {
@@ -274,8 +318,8 @@ bool WindowsNotificationManager::ShowTestNotification(std::string &out_status) {
 		}
 
 		AppNotificationBuilder builder;
-		builder.AddText(L"tSIP Test Notification");
-		builder.AddText(L"Incoming call alerts will appear here when tSIP is minimized or unfocused.");
+		builder.AddText(L"CWS Softphone Test Notification");
+		builder.AddText(L"Incoming call alerts will appear here when CWS Softphone is minimized or unfocused.");
 		builder.AddArgument(L"action", L"focus");
 		builder.SetTag(L"test_notif");
 		builder.SetGroup(L"test");

@@ -1,0 +1,26 @@
+tSIP Softphone (Modern WinUI 3 Edition) v0.4.0
+Third-Party Software Notices and Licenses
+====================================================================
+
+1. tSIP & tsip_core / tsip_winui
+   License: BSD 3-Clause License (see LICENSE)
+
+2. Creytiv re / rem / baresip_core
+   Copyright (C) 2010 Creytiv.com / Alfred E. Heggestad
+   License: BSD 3-Clause License (re/docs/COPYING, rem/docs/COPYING)
+
+3. sxmlc (XML SAX parser in re/src/sxmlc/)
+   License: BSD 2-Clause License (re/include/re_sxmlc.h)
+
+4. g722 (G.722 wideband codec)
+   License: Public Domain / Permissive CMU (g722/g722_encode.c)
+
+5. OpenSSL 4.1.1 (libssl-4-x64.dll, libcrypto-4-x64.dll)
+   License: Apache License 2.0 (https://www.openssl.org/source/license.html)
+
+6. Microsoft Windows App SDK (1.6.250205002) & C++/WinRT (2.0.240405.15)
+   License: MIT License / Microsoft Software License Terms
+
+7. Microsoft Visual C++ 2015-2022 Redistributable (x64)
+   Prerequisite runtime distributed by Microsoft under the Microsoft
+   Visual C++ Redistributable License.

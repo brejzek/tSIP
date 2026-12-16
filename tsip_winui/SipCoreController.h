@@ -32,6 +32,9 @@ struct SipAccountConfig {
 	std::string audio_play_dev{"default"};
 	bool log_sip{false};
 	int reg_expires{60};
+	bool mwi_enabled{true};
+	std::string mwi_mailbox;
+	int speaker_volume{100};
 };
 
 struct BlfTargetConfig {
@@ -74,6 +77,8 @@ public:
 	int SetAudioDevices(const std::string &src_mod, const std::string &src_dev,
 	                    const std::string &play_mod, const std::string &play_dev);
 	int SetSipTrace(bool enabled);
+	int SetMwiConfig(int account_id, bool enabled, const std::string &mailbox_uri);
+	int SetSpeakerVolume(int percent);
 	int RequestCallDiagnostics(uint32_t call_uid);
 
 	void LogFileAsync(const std::string &line);

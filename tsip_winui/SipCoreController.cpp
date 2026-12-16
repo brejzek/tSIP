@@ -266,7 +266,7 @@ void SipCoreController::ConnectAsync(const SipAccountConfig &acc,
 
 			tsip_core_config_t cfg{};
 			cfg.api_version = TSIP_CORE_API_VERSION;
-			cfg.user_agent = "tSIP-WinUI/0.3";
+			cfg.user_agent = "CWS-Softphone/0.5.1";
 			cfg.audio_src_mod = acc.audio_src_mod.empty() ? "wasapi" : acc.audio_src_mod.c_str();
 			cfg.audio_play_mod = acc.audio_play_mod.empty() ? "wasapi" : acc.audio_play_mod.c_str();
 			cfg.audio_src_dev = acc.audio_src_dev.empty() ? nullptr : acc.audio_src_dev.c_str();
@@ -306,7 +306,12 @@ void SipCoreController::ConnectAsync(const SipAccountConfig &acc,
 				m_core = new_core;
 			}
 
+			tsip_core_set_speaker_volume(new_core, acc.speaker_volume);
 			int err = tsip_core_start(new_core);
+			if (err == 0) {
+				tsip_core_set_mwi_config(new_core, 0, acc.mwi_enabled ? 1 : 0,
+				                         acc.mwi_mailbox.empty() ? nullptr : acc.mwi_mailbox.c_str());
+			}
 			if (err != 0) {
 				m_active_or_starting.store(false, std::memory_order_release);
 				StopAndDestroyCurrentCore();
@@ -425,6 +430,18 @@ int SipCoreController::SetAudioDevices(const std::string &src_mod, const std::st
 int SipCoreController::SetSipTrace(bool enabled) {
 	std::lock_guard<std::mutex> lock(m_core_mutex);
 	return m_core ? tsip_core_set_sip_trace(m_core, enabled ? 1 : 0) : ENOTCONN;
+}
+
+int SipCoreController::SetMwiConfig(int account_id, bool enabled, const std::string &mailbox_uri) {
+	std::lock_guard<std::mutex> lock(m_core_mutex);
+	return m_core ? tsip_core_set_mwi_config(m_core, account_id, enabled ? 1 : 0,
+	                                         mailbox_uri.empty() ? nullptr : mailbox_uri.c_str())
+	              : ENOTCONN;
+}
+
+int SipCoreController::SetSpeakerVolume(int percent) {
+	std::lock_guard<std::mutex> lock(m_core_mutex);
+	return tsip_core_set_speaker_volume(m_core, percent);
 }
 
 int SipCoreController::RequestCallDiagnostics(uint32_t call_uid) {

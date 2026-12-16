@@ -9,12 +9,16 @@
 #include "BlfSidecarModel.h"
 #include "ConfigExportImport.h"
 #include "WindowsCredentialStore.h"
+#include "WindowsTrayManager.h"
 #include "AudioRecoveryHelper.h"
 #include "ReconnectPolicy.h"
 #include "NetworkMonitor.h"
 #include "ContactMatching.h"
 #include "PhonebookModel.h"
+#include "CompanyDirectoryModel.h"
+#include "DialerDtmfLogic.h"
 #include "CallHistoryModel.h"
+#include "resource.h"
 
 #include <atomic>
 #include <chrono>
@@ -66,11 +70,16 @@ struct MainWindow : MainWindowT<MainWindow> {
 	~MainWindow();
 
 	void ApplyThemeOverride(int mode);
+	void HideToTray();
+	void RestoreFromTray();
+	void RequestFullExit();
+	bool ShouldStartMinimizedToTray() const { return m_start_minimized_to_tray; }
 
 	void OnReconnectClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnRetryAudioClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnThemeToggleClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnSettingsClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
+	void OnRootPreviewKeyDown(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const &);
 	void OnDialBoxKeyDown(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const &);
 	void OnBackspaceClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnClearDialClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
@@ -92,15 +101,16 @@ struct MainWindow : MainWindowT<MainWindow> {
 	void OnSidecarRemoveRowClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnSidecarSaveClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnSidecarCancelClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
-	void OnCopyLogClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
-	void OnClearLogClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
-	void OnVerboseSipTraceClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
+	void OnVoicemailClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
+	void OnCallVolumeChanged(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const &);
 	void OnContactsToggleClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnHistoryToggleClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnWorkspaceContactsTabClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnWorkspaceHistoryTabClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnWorkspaceCloseClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnContactsSearchChanged(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::Controls::TextChangedEventArgs const &);
+	void OnContactsSourceFilterChanged(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const &);
+	void OnRefreshCompanyContactsClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnAddContactClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnImportContactsCsvClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
 	void OnExportContactsCsvClick(winrt::Windows::Foundation::IInspectable const &, winrt::Microsoft::UI::Xaml::RoutedEventArgs const &);
@@ -117,6 +127,7 @@ private:
 	                                 std::string &play_mod, std::string &play_dev) const;
 	void LoadSavedPasswordForCurrentAccount();
 	void OnNetworkChanged();
+	void OnSystemResume();
 	void ScheduleReconnectIfNeeded(int sip_code);
 
 	tsip_winui_cfg::BlfSidecarLayout &ActiveSidecarLayout();
@@ -160,6 +171,14 @@ private:
 	                                  const std::string &source_path);
 	void UpdateCallControls();
 	void UpdateCallTimerDisplay();
+	bool HasEstablishedActiveCall() const;
+	bool SendInCallDtmf(char digit);
+	void UpdateVoicemailUi();
+	void RefreshCompanyDirectoryAsync(bool user_initiated);
+	void SetVerboseSipTrace(bool enabled);
+	std::string BuildSanitizedDiagnosticsText() const;
+	void OpenDiagnosticExportDialog();
+	void OpenLogFolder();
 	void AppendDiagLog(const std::string &line);
 	void ConnectWithCurrentConfig(const std::string &password);
 	void DisconnectCore();
@@ -204,13 +223,39 @@ private:
 	bool m_verbose_sip_trace{false};
 	bool m_ringtone_enabled{true};
 	int m_ringtone_volume{80};
+	int m_call_volume{100};
 	std::string m_ringtone_device_id;
 	std::string m_ringtone_device_name;
 	bool m_keypad_sounds_enabled{true};
 	bool m_ringback_enabled{true};
 	bool m_desktop_notifications_enabled{true};
+	std::string m_voicemail_dial{"*97"};
+	bool m_mwi_enabled{true};
+	std::string m_mwi_mailbox;
+	bool m_mwi_notify_enabled{true};
+	bool m_mwi_supported{false};
+	int m_mwi_new{0};
+	int m_mwi_old{0};
+	std::string m_mwi_status_text{"Not subscribed"};
+	tsip_win32::MwiNotificationTracker m_mwi_tracker;
 	std::string m_runtime_mic_error;
 	std::string m_runtime_speaker_error;
+	std::deque<std::string> m_diag_lines;
+	std::string m_last_reg_summary{"Not Registered"};
+	std::string m_last_rtp_summary{"No active media"};
+	winrt::Microsoft::UI::Xaml::DispatcherTimer m_diag_auto_off_timer{nullptr};
+
+	std::string m_company_csv_path;
+	int m_company_refresh_min{5};
+	tsip_winui_dir::CompanyDirectoryStore m_company_dir;
+	tsip_winui_dir::ContactSourceFilter m_contacts_source_filter{tsip_winui_dir::ContactSourceFilter::All};
+	std::atomic<bool> m_company_refresh_inflight{false};
+	winrt::Microsoft::UI::Xaml::DispatcherTimer m_company_refresh_timer{nullptr};
+	tsip_win32::WindowsTrayManager m_tray_mgr;
+	bool m_close_to_tray{true};
+	bool m_start_minimized_to_tray{false};
+	bool m_launch_at_signin{false};
+	bool m_force_exit{false};
 
 	int m_theme_mode{0};     // 0=Auto, 1=Light, 2=Dark
 	int m_blf_click_mode{0}; // 0=Blind Transfer, 1=Attended Consult
@@ -250,6 +295,7 @@ private:
 	std::vector<std::string> m_subscribed_extensions;
 	std::vector<SidecarTileRefs> m_sidecar_tiles;
 	std::map<uint32_t, ActiveCallInfo> m_calls;
+	std::map<uint32_t, std::string> m_call_dialed_targets;
 	uint32_t m_current_call_uid{0};
 	tsip_winui_net::ReconnectPolicy m_reconnect_policy;
 	tsip_win32::NetworkMonitor m_net_monitor;

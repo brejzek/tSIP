@@ -16,7 +16,7 @@
 
 namespace tsip_winui_cfg {
 
-static constexpr int kConfigSchemaVersion = 3;
+static constexpr int kConfigSchemaVersion = 4;
 static constexpr size_t kMaxConfigImportBytes = 512 * 1024;
 
 struct PortableAccountConfig {
@@ -28,6 +28,10 @@ struct PortableAccountConfig {
 	std::string auth_user;
 	std::string display_name;
 	std::string media_enc{"none"};
+	std::string voicemail_dial{"*97"};
+	bool mwi_enabled{true};
+	std::string mwi_mailbox;
+	bool mwi_notify_enabled{true};
 };
 
 struct PortableSoundPrefs {
@@ -36,6 +40,7 @@ struct PortableSoundPrefs {
 	bool keypad_sounds_enabled{true};
 	bool ringback_enabled{true};
 	bool desktop_notifications_enabled{true};
+	int call_volume{100};
 };
 
 struct PortableUiPrefs {
@@ -113,8 +118,12 @@ inline void AppendSidecarJson(std::ostringstream &oss, const BlfSidecarLayout &s
 			const auto &k = sidecar.keys[i];
 			oss << ind3 << "{\n";
 			oss << ind4 << "\"id\": " << JsonEscape(k.id) << ",\n";
+			oss << ind4 << "\"key_type\": " << JsonEscape(SidecarKeyTypeToString(k.key_type)) << ",\n";
 			oss << ind4 << "\"ext\": " << JsonEscape(k.extension) << ",\n";
 			oss << ind4 << "\"name\": " << JsonEscape(k.display_name) << ",\n";
+			if (!k.description.empty()) {
+				oss << ind4 << "\"description\": " << JsonEscape(k.description) << ",\n";
+			}
 			oss << ind4 << "\"row\": " << k.row << ",\n";
 			oss << ind4 << "\"col\": " << k.col << ",\n";
 			oss << ind4 << "\"click_action\": " << static_cast<int>(k.click_action) << "\n";
@@ -539,26 +548,47 @@ inline bool ParseStrictSidecarObject(const JsonValue &scVal,
 			return false;
 		}
 
+		SidecarKeyType keyType = SidecarKeyType::Blf;
+		if (kv.Get("key_type")) {
+			std::string ktStr;
+			if (!kv.GetString("key_type", ktStr) || !ParseSidecarKeyType(ktStr, keyType)) {
+				err = "Sidecar key '" + id + "' has invalid 'key_type'.";
+				return false;
+			}
+		}
+
 		std::string ext;
 		if (!kv.GetString("ext", ext)) {
-			err = "BLF key '" + id + "' is missing string 'ext'.";
+			err = "Sidecar key '" + id + "' is missing string 'ext'.";
 			return false;
 		}
 		ext = TrimAscii(ext);
-		if (!IsValidBlfExtension(ext)) {
+		if (keyType == SidecarKeyType::SpeedDial) {
+			if (!IsValidSpeedDialTarget(ext)) {
+				err = "Invalid Speed Dial target '" + ext + "' in key '" + id + "'.";
+				return false;
+			}
+		} else if (!IsValidBlfExtension(ext)) {
 			err = "Invalid BLF extension '" + ext + "' in key '" + id + "'.";
 			return false;
 		}
 
 		std::string name;
 		if (kv.Get("name") && !kv.GetString("name", name)) {
-			err = "BLF key '" + id + "' has non-string 'name'.";
+			err = "Sidecar key '" + id + "' has non-string 'name'.";
 			return false;
 		}
 		name = TrimAscii(name);
 		if (name.empty()) {
-			name = "Ext " + ext;
+			name = (keyType == SidecarKeyType::SpeedDial) ? ext : ("Ext " + ext);
 		}
+
+		std::string desc;
+		if (kv.Get("description") && !kv.GetString("description", desc)) {
+			err = "Sidecar key '" + id + "' has non-string 'description'.";
+			return false;
+		}
+		desc = TrimAscii(desc);
 
 		int row = -1;
 		if (!kv.GetInt("row", row) || row < 0 || row >= rowCount) {
@@ -597,12 +627,16 @@ inline bool ParseStrictSidecarObject(const JsonValue &scVal,
 
 		BlfSidecarKey k;
 		k.id = std::move(id);
+		k.key_type = keyType;
 		k.extension = std::move(ext);
 		k.display_name = std::move(name);
+		k.description = std::move(desc);
 		k.row = row;
 		k.col = col;
 		k.group = ColToGroup(col);
-		k.click_action = static_cast<BlfClickAction>(actionInt);
+		k.click_action = (keyType == SidecarKeyType::SpeedDial)
+		                     ? BlfClickAction::DialOnly
+		                     : static_cast<BlfClickAction>(actionInt);
 		out.keys.push_back(std::move(k));
 	}
 
@@ -702,7 +736,11 @@ inline std::string ExportFullConfigJson(const FullExportConfig &cfg) {
 	oss << "    \"proxy\": " << detail::JsonEscape(cfg.account.proxy) << ",\n";
 	oss << "    \"user\": " << detail::JsonEscape(cfg.account.user) << ",\n";
 	oss << "    \"auth_user\": " << detail::JsonEscape(cfg.account.auth_user) << ",\n";
-	oss << "    \"display_name\": " << detail::JsonEscape(cfg.account.display_name) << "\n";
+	oss << "    \"display_name\": " << detail::JsonEscape(cfg.account.display_name) << ",\n";
+	oss << "    \"voicemail_dial\": " << detail::JsonEscape(cfg.account.voicemail_dial.empty() ? "*97" : cfg.account.voicemail_dial) << ",\n";
+	oss << "    \"mwi_enabled\": " << (cfg.account.mwi_enabled ? "true" : "false") << ",\n";
+	oss << "    \"mwi_mailbox\": " << detail::JsonEscape(cfg.account.mwi_mailbox) << ",\n";
+	oss << "    \"mwi_notify_enabled\": " << (cfg.account.mwi_notify_enabled ? "true" : "false") << "\n";
 	oss << "  },\n";
 	oss << "  \"ui\": {\n";
 	oss << "    \"theme_mode\": " << cfg.ui.theme_mode << ",\n";
@@ -711,6 +749,7 @@ inline std::string ExportFullConfigJson(const FullExportConfig &cfg) {
 	oss << "  \"sounds\": {\n";
 	oss << "    \"ringtone_enabled\": " << (cfg.sounds.ringtone_enabled ? "true" : "false") << ",\n";
 	oss << "    \"ringtone_volume\": " << cfg.sounds.ringtone_volume << ",\n";
+	oss << "    \"call_volume\": " << cfg.sounds.call_volume << ",\n";
 	oss << "    \"keypad_sounds_enabled\": " << (cfg.sounds.keypad_sounds_enabled ? "true" : "false") << ",\n";
 	oss << "    \"ringback_enabled\": " << (cfg.sounds.ringback_enabled ? "true" : "false") << ",\n";
 	oss << "    \"desktop_notifications_enabled\": " << (cfg.sounds.desktop_notifications_enabled ? "true" : "false") << "\n";
@@ -811,6 +850,23 @@ inline ConfigImportResult ParseAndValidateFullConfigImport(const std::string &js
 	res.account.auth_user = TrimAscii(res.account.auth_user);
 	acctVal->GetString("display_name", res.account.display_name);
 	res.account.display_name = TrimAscii(res.account.display_name);
+	if (acctVal->Get("voicemail_dial") && acctVal->GetString("voicemail_dial", res.account.voicemail_dial)) {
+		res.account.voicemail_dial = TrimAscii(res.account.voicemail_dial);
+	}
+	if (res.account.voicemail_dial.empty()) {
+		res.account.voicemail_dial = "*97";
+	}
+	if (acctVal->Get("mwi_enabled") && !acctVal->GetBool("mwi_enabled", res.account.mwi_enabled)) {
+		res.error = "'account.mwi_enabled' must be a boolean.";
+		return res;
+	}
+	if (acctVal->Get("mwi_mailbox") && acctVal->GetString("mwi_mailbox", res.account.mwi_mailbox)) {
+		res.account.mwi_mailbox = TrimAscii(res.account.mwi_mailbox);
+	}
+	if (acctVal->Get("mwi_notify_enabled") && !acctVal->GetBool("mwi_notify_enabled", res.account.mwi_notify_enabled)) {
+		res.error = "'account.mwi_notify_enabled' must be a boolean.";
+		return res;
+	}
 
 	if (const detail::JsonValue *uiVal = root.Get("ui")) {
 		if (uiVal->type != detail::JsonValue::Type::Object) {
@@ -853,6 +909,14 @@ inline ConfigImportResult ParseAndValidateFullConfigImport(const std::string &js
 				return res;
 			}
 			res.sounds.ringtone_volume = vol;
+		}
+		if (sndVal->Get("call_volume")) {
+			int vol = 100;
+			if (!sndVal->GetInt("call_volume", vol) || vol < 0 || vol > 100) {
+				res.error = "'sounds.call_volume' must be 0..100.";
+				return res;
+			}
+			res.sounds.call_volume = vol;
 		}
 		if (sndVal->Get("keypad_sounds_enabled") && !sndVal->GetBool("keypad_sounds_enabled", res.sounds.keypad_sounds_enabled)) {
 			res.error = "'sounds.keypad_sounds_enabled' must be a boolean.";

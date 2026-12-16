@@ -1,5 +1,6 @@
 #include "PhoneSoundLogic.h"
 #include "PhoneSoundManager.h"
+#include "DialerDtmfLogic.h"
 
 #include <chrono>
 #include <cmath>
@@ -230,6 +231,59 @@ void test_wasapi_sound_manager_lifecycle() {
 	check(!mgr.IsRunning(), "PhoneSoundManager shut down cleanly");
 }
 
+void test_mwi_notification_tracker_dedup() {
+	using tsip_win32::MwiNotificationTracker;
+	MwiNotificationTracker tr;
+	// Unsupported/unknown MWI must never notify and badge must be 0
+	check(!tr.ShouldNotify(true, false, 2), "Unsupported MWI suppressed");
+	check(MwiNotificationTracker::BadgeCount(false, 2) == 0, "Unknown MWI badge is 0");
+	// Voice-Message: 2/7 -> badge displays 2
+	check(MwiNotificationTracker::BadgeCount(true, 2) == 2, "Badge displays 2 unread");
+	check(MwiNotificationTracker::BadgeCount(true, 0) == 0, "Zero new messages hides badge");
+	// Initial MWI snapshot at startup updates baseline without firing toast
+	check(!tr.ShouldNotify(true, true, 2), "Initial MWI snapshot does not notify");
+	// Unchanged count must not re-notify
+	check(!tr.ShouldNotify(true, true, 2), "Unchanged MWI count does not re-notify");
+	// Decrease from 2 to 1 does not notify
+	check(!tr.ShouldNotify(true, true, 1), "Decreased MWI count does not notify");
+	// Increase from 1 to 3 notifies
+	check(tr.ShouldNotify(true, true, 3), "Increased MWI count notifies");
+	// Drop to 0 does not notify, then rising to 1 notifies again
+	check(!tr.ShouldNotify(true, true, 0), "Zero MWI count does not notify");
+	check(tr.ShouldNotify(true, true, 1), "New MWI after zero notifies");
+	// Disabled setting suppresses notification
+	check(!tr.ShouldNotify(false, true, 5), "Disabled MWI notify setting suppresses");
+}
+
+void test_keyboard_dtmf_and_dial_field_lifecycle() {
+	using namespace tsip_winui_dial;
+	// Top-row digits, Shift+8 '*', Shift+3 '#'
+	check(MapVirtualKeyToDtmf('0', false, false, false) == '0', "Top-row 0");
+	check(MapVirtualKeyToDtmf('9', false, false, false) == '9', "Top-row 9");
+	check(MapVirtualKeyToDtmf('8', true, false, false) == '*', "Shift+8 -> *");
+	check(MapVirtualKeyToDtmf('3', true, false, false) == '#', "Shift+3 -> #");
+	// NumPad 0-9 and NumPad '*'
+	check(MapVirtualKeyToDtmf(0x60, false, false, false) == '0', "NumPad 0");
+	check(MapVirtualKeyToDtmf(0x65, false, false, false) == '5', "NumPad 5");
+	check(MapVirtualKeyToDtmf(0x6A, false, false, false) == '*', "NumPad *");
+	// Ctrl/Alt modifiers ignored
+	check(MapVirtualKeyToDtmf('5', false, true, false) == '\0', "Ctrl+5 ignored");
+	check(MapVirtualKeyToDtmf('5', false, false, true) == '\0', "Alt+5 ignored");
+
+	// Capture gating: established call only, no repeat, no modal, no non-dial text box
+	check(ShouldCaptureKeyboardDtmf(true, false, false, false), "Capture during established call");
+	check(!ShouldCaptureKeyboardDtmf(false, false, false, false), "Do not capture when idle/ringing");
+	check(!ShouldCaptureKeyboardDtmf(true, true, false, false), "Ignore key repeat");
+	check(!ShouldCaptureKeyboardDtmf(true, false, true, false), "Ignore when modal dialog open");
+	check(!ShouldCaptureKeyboardDtmf(true, false, false, true), "Ignore when editing Contacts/Search");
+
+	// Dial field cleanup on call closed
+	check(ShouldClearDialFieldOnCallClosed("*97", "*97", false), "Clears voicemail *97 after call ends");
+	check(ShouldClearDialFieldOnCallClosed("105", "sip:105@192.168.16.10", false), "Clears matching extension");
+	check(!ShouldClearDialFieldOnCallClosed("102", "*97", false), "Preserves separately entered new-call text");
+	check(!ShouldClearDialFieldOnCallClosed("*97", "*97", true), "Does not clear while another call is active");
+}
+
 } // namespace
 
 int main() {
@@ -239,6 +293,8 @@ int main() {
 	test_synthesis_and_dtmf();
 	test_notification_tracker();
 	test_wasapi_sound_manager_lifecycle();
+	test_mwi_notification_tracker_dedup();
+	test_keyboard_dtmf_and_dial_field_lifecycle();
 
 	if (g_failures == 0) {
 		std::printf("ALL PHONE SOUND TESTS PASSED\n");

@@ -309,6 +309,15 @@ void PhoneSoundManager::PlayKeypadTone(char digit) {
 	WakeWorker();
 }
 
+void PhoneSoundManager::PlayVoicemailAlert(int volume_percent) {
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_voicemail_alert_vol = ClampVolumePercent(volume_percent);
+		++m_voicemail_alert_seq;
+	}
+	WakeWorker();
+}
+
 void PhoneSoundManager::NotifyAudioDeviceChanged() {
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -367,6 +376,11 @@ void PhoneSoundManager::WorkerLoop() {
 	char active_keypad_digit = '\0';
 	uint32_t keypad_pos_frames = 0;
 	uint32_t keypad_total_frames = 0;
+	uint64_t handled_vm_seq = 0;
+	bool active_vm_alert = false;
+	int active_vm_vol = 80;
+	uint32_t vm_pos_frames = 0;
+	uint32_t vm_total_frames = 0;
 	bool open_error_logged = false;
 
 	while (!m_stop_requested.load(std::memory_order_acquire)) {
@@ -378,6 +392,8 @@ void PhoneSoundManager::WorkerLoop() {
 		bool devices_dirty = false;
 		char new_keypad_digit = '\0';
 		uint64_t new_keypad_seq = 0;
+		uint64_t new_vm_seq = 0;
+		int new_vm_vol = 80;
 		bool profile_dirty = false;
 		RingbackProfile profile{};
 
@@ -392,6 +408,8 @@ void PhoneSoundManager::WorkerLoop() {
 			m_devices_dirty = false;
 			new_keypad_digit = m_pending_keypad_digit;
 			new_keypad_seq = m_keypad_seq;
+			new_vm_seq = m_voicemail_alert_seq;
+			new_vm_vol = m_voicemail_alert_vol;
 			profile_dirty = m_profile_dirty;
 			if (profile_dirty) {
 				profile = m_ringback_profile;
@@ -409,6 +427,13 @@ void PhoneSoundManager::WorkerLoop() {
 			keypad_pos_frames = 0;
 			keypad_total_frames = 0;
 		}
+		if (new_vm_seq != handled_vm_seq) {
+			handled_vm_seq = new_vm_seq;
+			active_vm_alert = (new_vm_vol > 0);
+			active_vm_vol = new_vm_vol;
+			vm_pos_frames = 0;
+			vm_total_frames = 0;
+		}
 
 		if (mode != last_mode) {
 			synth.Reset();
@@ -419,7 +444,8 @@ void PhoneSoundManager::WorkerLoop() {
 		const bool want_ringtone = (mode == ContinuousSoundMode::Ringtone && ringtone_vol > 0);
 		const bool want_ringback = (mode == ContinuousSoundMode::Ringback);
 		const bool want_keypad = (active_keypad_digit != '\0' && !want_ringtone);
-		const bool any_audio_needed = want_ringtone || want_ringback || want_keypad;
+		const bool want_vm_alert = (active_vm_alert && !want_ringtone && !want_ringback && active_vm_vol > 0);
+		const bool any_audio_needed = want_ringtone || want_ringback || want_keypad || want_vm_alert;
 
 		if (!any_audio_needed) {
 			if (stream.IsOpen()) {
@@ -428,6 +454,9 @@ void PhoneSoundManager::WorkerLoop() {
 			active_keypad_digit = '\0';
 			keypad_pos_frames = 0;
 			keypad_total_frames = 0;
+			active_vm_alert = false;
+			vm_pos_frames = 0;
+			vm_total_frames = 0;
 			open_error_logged = false;
 			WaitForSingleObject(static_cast<HANDLE>(m_wake_event), INFINITE);
 			continue;
@@ -443,7 +472,7 @@ void PhoneSoundManager::WorkerLoop() {
 			continue;
 		}
 
-		const bool need_ringtone_route = want_ringtone;
+		const bool need_ringtone_route = want_ringtone || want_vm_alert;
 		const std::string &target_dev = need_ringtone_route ? ringtone_dev : speaker_dev;
 
 		if (devices_dirty || !stream.IsOpen() ||
@@ -471,6 +500,9 @@ void PhoneSoundManager::WorkerLoop() {
 
 		if (want_keypad && keypad_total_frames == 0) {
 			keypad_total_frames = std::max<uint32_t>(1, (stream.mix_fmt->nSamplesPerSec * 90) / 1000);
+		}
+		if (want_vm_alert && vm_total_frames == 0) {
+			vm_total_frames = std::max<uint32_t>(1, (stream.mix_fmt->nSamplesPerSec * 220) / 1000);
 		}
 
 		UINT32 padding = 0;
@@ -524,6 +556,32 @@ void PhoneSoundManager::WorkerLoop() {
 				active_keypad_digit = '\0';
 				keypad_pos_frames = 0;
 				keypad_total_frames = 0;
+			}
+		}
+
+		if (want_vm_alert && vm_pos_frames < vm_total_frames) {
+			const uint32_t rem = vm_total_frames - vm_pos_frames;
+			const uint32_t to_mix = std::min<uint32_t>(avail, rem);
+			const float gain = 0.25f * (static_cast<float>(active_vm_vol) / 100.0f);
+			const uint32_t half = vm_total_frames / 2;
+			const uint32_t fade = std::max<uint32_t>(1, (sr * 10) / 1000);
+			for (uint32_t i = 0; i < to_mix; ++i) {
+				const uint32_t idx = vm_pos_frames + i;
+				const float freq = (idx < half) ? 880.0f : 1174.66f;
+				float env = 1.0f;
+				if (idx < fade) {
+					env = static_cast<float>(idx) / static_cast<float>(fade);
+				} else if (vm_total_frames - idx < fade) {
+					env = static_cast<float>(vm_total_frames - idx) / static_cast<float>(fade);
+				}
+				const float s = std::sin(2.0f * 3.14159265f * freq * static_cast<float>(idx) / static_cast<float>(sr)) * gain * env;
+				mono_buf[i] = std::max(-0.95f, std::min(0.95f, mono_buf[i] + s));
+			}
+			vm_pos_frames += to_mix;
+			if (vm_pos_frames >= vm_total_frames) {
+				active_vm_alert = false;
+				vm_pos_frames = 0;
+				vm_total_frames = 0;
 			}
 		}
 

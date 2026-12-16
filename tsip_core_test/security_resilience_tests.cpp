@@ -1,4 +1,5 @@
 #include "AudioRecoveryHelper.h"
+#include "WindowsTrayManager.h"
 #include "ConfigExportImport.h"
 #include "LogRedactor.h"
 #include "NetworkMonitor.h"
@@ -177,7 +178,27 @@ static void test_reconnect_policy() {
 	assert(d2.should_schedule);
 	assert(d2.delay_ms == 4000);
 
-	// Auth failure (401/403) halts automatic retries
+	// Transient 401/407 Digest challenge must NOT halt immediately
+	policy.OnReconnectDispatched();
+	auto c401_1 = policy.OnRegistrationFailed(401, 20);
+	assert(c401_1.should_schedule);
+	assert(!c401_1.auth_halted);
+	policy.OnReconnectDispatched();
+	auto c407_2 = policy.OnRegistrationFailed(407, 20);
+	assert(c407_2.should_schedule);
+	assert(!c407_2.auth_halted);
+	// 3rd consecutive auth challenge rejection halts automatic retries (prevents reg storm)
+	policy.OnReconnectDispatched();
+	auto c401_3 = policy.OnRegistrationFailed(401, 20);
+	assert(!c401_3.should_schedule);
+	assert(c401_3.auth_halted);
+	assert(policy.IsAuthHalted());
+
+	policy.OnManualReconnect();
+	assert(!policy.IsAuthHalted());
+	assert(policy.ConsecutiveAuthFailures() == 0);
+
+	// Permanent 403/404 halts immediately
 	auto authFail = policy.OnRegistrationFailed(403, 20);
 	assert(!authFail.should_schedule);
 	assert(authFail.auth_halted);
@@ -255,6 +276,32 @@ static void test_network_monitor_lifecycle() {
 	std::cout << "[PASS] NetworkMonitor start/stop lifecycle\n";
 }
 
+static void test_diagnostics_bundle_redaction() {
+	const std::string raw =
+	    "Authorization: Digest username=\"104\", response=\"deadbeef1234\"\n"
+	    "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:SecretKeyMaterialBase64\n"
+	    "password=MySuperSecret123\n";
+	const std::string red = tsip_winui_sec::RedactSensitiveLogText(raw);
+	assert(red.find("deadbeef1234") == std::string::npos);
+	assert(red.find("SecretKeyMaterialBase64") == std::string::npos);
+	assert(red.find("MySuperSecret123") == std::string::npos);
+	std::cout << "[PASS] Diagnostics bundle redaction\n";
+}
+
+static void test_tray_close_decision_and_shutdown() {
+	using tsip_win32::DecideWindowCloseAction;
+	using tsip_win32::TrayCloseDecision;
+	// Default: close_to_tray=true -> HideToTray
+	assert(DecideWindowCloseAction(true, false, false) == TrayCloseDecision::HideToTray);
+	// User selected Exit on close -> ExitApp
+	assert(DecideWindowCloseAction(false, false, false) == TrayCloseDecision::ExitApp);
+	// Tray menu Exit (force_exit=true) -> ExitApp even when close_to_tray=true
+	assert(DecideWindowCloseAction(true, true, false) == TrayCloseDecision::ExitApp);
+	// Windows sign-out / shutdown -> ExitApp even when close_to_tray=true
+	assert(DecideWindowCloseAction(true, false, true) == TrayCloseDecision::ExitApp);
+	std::cout << "[PASS] System tray close/exit/sign-out decision logic\n";
+}
+
 int main() {
 	test_credential_store_and_clear();
 	test_plaintext_migration_and_bak_warning();
@@ -263,6 +310,8 @@ int main() {
 	test_reconnect_policy();
 	test_audio_recovery_helper();
 	test_network_monitor_lifecycle();
+	test_diagnostics_bundle_redaction();
+	test_tray_close_decision_and_shutdown();
 	std::cout << "ALL MILESTONE 3B SECURITY & RESILIENCE TESTS PASSED\n";
 	return 0;
 }

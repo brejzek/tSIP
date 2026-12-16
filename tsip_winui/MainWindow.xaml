@@ -2,9 +2,9 @@
     x:Class="tsip_winui.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="tSIP Softphone">
+    Title="CWS Softphone">
 
-    <Grid x:Name="RootGrid">
+    <Grid x:Name="RootGrid" PreviewKeyDown="OnRootPreviewKeyDown">
         <Grid.RowDefinitions>
             <RowDefinition Height="32"/>
             <RowDefinition Height="*"/>
@@ -13,13 +13,9 @@
         <!-- Custom Slim Draggable Title Bar -->
         <Grid x:Name="AppTitleBar" Grid.Row="0" Background="Transparent" Padding="14,0,140,0">
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Border Width="18" Height="18" CornerRadius="4"
-                        Background="{ThemeResource AccentFillColorDefaultBrush}">
-                    <FontIcon Glyph="&#xE717;" FontSize="10" Foreground="White"
-                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                </Border>
-                <TextBlock Text="tSIP Softphone" FontSize="12" FontWeight="SemiBold"
-                           VerticalAlignment="Center" Opacity="0.9"/>
+                <Image Source="Assets/cws_logo_32.png" Width="18" Height="18" VerticalAlignment="Center"/>
+                <TextBlock Text="CWS Softphone" FontSize="12" FontWeight="SemiBold"
+                           VerticalAlignment="Center" Opacity="0.92"/>
             </StackPanel>
         </Grid>
 
@@ -201,6 +197,7 @@
                             BorderThickness="1" CornerRadius="8" Padding="14">
                         <Grid RowSpacing="10">
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
@@ -426,12 +423,52 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
+
+                        <!-- Voicemail Access & Compact Call Speaker Volume -->
+                        <Grid Grid.Row="4" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="VoicemailBtn" Grid.Column="0"
+                                    AutomationProperties.AutomationId="VoicemailBtn"
+                                    AutomationProperties.Name="Voicemail"
+                                    CornerRadius="6" Padding="10,6" Click="OnVoicemailClick"
+                                    ToolTipService.ToolTip="Dial Voicemail">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE715;" FontSize="13"/>
+                                    <TextBlock Text="Voicemail" FontSize="12" FontWeight="SemiBold"/>
+                                    <Border x:Name="VoicemailBadge" Visibility="Collapsed"
+                                            CornerRadius="8" Padding="5,1" Background="#DA3633" VerticalAlignment="Center">
+                                        <TextBlock x:Name="VoicemailCountText" Text="0"
+                                                   Foreground="White" FontSize="10" FontWeight="SemiBold"/>
+                                    </Border>
+                                </StackPanel>
+                            </Button>
+                            <Grid Grid.Column="1" ColumnSpacing="6" VerticalAlignment="Center">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0" Glyph="&#xE767;" FontSize="13" Opacity="0.75" VerticalAlignment="Center"/>
+                                <Slider x:Name="CallVolumeSlider" Grid.Column="1"
+                                        AutomationProperties.AutomationId="CallVolumeSlider"
+                                        AutomationProperties.Name="Call Speaker Volume"
+                                        Minimum="0" Maximum="100" Value="100"
+                                        VerticalAlignment="Center" ValueChanged="OnCallVolumeChanged"
+                                        ToolTipService.ToolTip="Call speaker output volume"/>
+                                <TextBlock x:Name="CallVolumeText" Grid.Column="2" Text="100%"
+                                           FontSize="11" Opacity="0.78" Width="34" TextAlignment="Right"
+                                           VerticalAlignment="Center"/>
+                            </Grid>
+                        </Grid>
                     </Grid>
                     </Border>
                 </ScrollViewer>
 
-                <!-- Center Panel: Always-Visible Two-Column BLF Sidecar (MaxWidth Bounded) -->
-                <Border x:Name="SidecarPanel" Grid.Column="1" AutomationProperties.AutomationId="SidecarPanel" AutomationProperties.Name="BLF Sidecar Panel"
+                <!-- Center Panel: Always-Visible Two-Column Sidecar (MaxWidth Bounded) -->
+                <Border x:Name="SidecarPanel" Grid.Column="1" AutomationProperties.AutomationId="SidecarPanel" AutomationProperties.Name="Sidecar Panel"
                         MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -455,7 +492,7 @@
 
                             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                 <SymbolIcon Symbol="People"/>
-                                <TextBlock Text="BLF Sidecar" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Text="Sidecar" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                 <Border CornerRadius="10" Padding="8,2" VerticalAlignment="Center"
                                         Background="{ThemeResource SubtleFillColorSecondaryBrush}">
                                     <TextBlock x:Name="BlfCountText" Text="0" FontSize="12" FontWeight="SemiBold"/>
@@ -575,7 +612,7 @@
                                     </Canvas>
                                 </Grid>
                             </ScrollViewer>
-                            <TextBlock x:Name="BlfEmptyText" Text="No matching BLF keys."
+                            <TextBlock x:Name="BlfEmptyText" Text="No matching Sidecar keys."
                                        Visibility="Collapsed" Opacity="0.65"
                                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Grid>
@@ -605,12 +642,12 @@
                             </Grid.ColumnDefinitions>
                             <Button x:Name="WorkspaceBackToBlfBtn" Grid.Column="0"
                                     AutomationProperties.AutomationId="WorkspaceBackToBlfBtn"
-                                    AutomationProperties.Name="Back to BLF"
+                                    AutomationProperties.Name="Back to Sidecar"
                                     Visibility="Collapsed" CornerRadius="6" Padding="8,6"
-                                    Click="OnWorkspaceCloseClick" ToolTipService.ToolTip="Return to BLF sidecar">
+                                    Click="OnWorkspaceCloseClick" ToolTipService.ToolTip="Return to Sidecar">
                                 <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
                                     <SymbolIcon Symbol="Back"/>
-                                    <TextBlock x:Name="WorkspaceBackToBlfText" Text="BLF" FontSize="12" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="WorkspaceBackToBlfText" Text="Sidecar" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Button>
                             <Button x:Name="WorkspaceContactsTabBtn" Grid.Column="1"
@@ -645,6 +682,8 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
 
@@ -654,6 +693,35 @@
                                      TextChanged="OnContactsSearchChanged"/>
 
                             <Grid Grid.Row="1" ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <ComboBox x:Name="ContactsSourceFilterBox" Grid.Column="0"
+                                          AutomationProperties.AutomationId="ContactsSourceFilterBox"
+                                          HorizontalAlignment="Stretch" SelectedIndex="0" FontSize="12"
+                                          SelectionChanged="OnContactsSourceFilterChanged">
+                                    <ComboBoxItem Content="All Contacts"/>
+                                    <ComboBoxItem Content="Personal"/>
+                                    <ComboBoxItem Content="Company"/>
+                                </ComboBox>
+                                <Button x:Name="RefreshCompanyContactsBtn" Grid.Column="1"
+                                        AutomationProperties.AutomationId="RefreshCompanyContactsBtn"
+                                        CornerRadius="6" Padding="10,5" FontSize="12"
+                                        Click="OnRefreshCompanyContactsClick"
+                                        ToolTipService.ToolTip="Refresh shared Company Contacts CSV">
+                                    <StackPanel Orientation="Horizontal" Spacing="4">
+                                        <SymbolIcon Symbol="Refresh"/>
+                                        <TextBlock Text="Refresh" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <TextBlock x:Name="CompanyDirStatusText" Grid.Row="2"
+                                       Visibility="Collapsed" FontSize="11" Opacity="0.72"
+                                       TextTrimming="CharacterEllipsis"/>
+
+                            <Grid Grid.Row="3" ColumnSpacing="6">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
@@ -670,17 +738,17 @@
                                 </Button>
                                 <Button x:Name="ImportCsvBtn" Grid.Column="1" CornerRadius="6" Padding="8,5"
                                         FontSize="12" Click="OnImportContactsCsvClick"
-                                        ToolTipService.ToolTip="Import contacts from CSV">
+                                        ToolTipService.ToolTip="Import personal contacts from CSV">
                                     <TextBlock Text="Import"/>
                                 </Button>
                                 <Button x:Name="ExportCsvBtn" Grid.Column="2" CornerRadius="6" Padding="8,5"
                                         FontSize="12" Click="OnExportContactsCsvClick"
-                                        ToolTipService.ToolTip="Export contacts to CSV">
+                                        ToolTipService.ToolTip="Export personal contacts to CSV">
                                     <TextBlock Text="Export"/>
                                 </Button>
                             </Grid>
 
-                            <Grid Grid.Row="2">
+                            <Grid Grid.Row="4">
                                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                     <StackPanel x:Name="ContactsListPanel" Spacing="8" Padding="0,0,4,0"/>
                                 </ScrollViewer>
@@ -747,55 +815,15 @@
                 </Border>
             </Grid>
 
-            <!-- Row 3: Collapsible SIP & Call Diagnostics -->
-            <Expander x:Name="DiagExpander" Grid.Row="3" HorizontalAlignment="Stretch" IsExpanded="False" CornerRadius="8">
-                <Expander.Header>
-                    <Grid ColumnSpacing="10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock x:Name="FooterLogText" Grid.Column="0"
-                                   Text="Ready. Open Settings to configure SIP account &amp; BLF extensions."
-                                   Opacity="0.75" FontSize="12" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock Grid.Column="1" Text="Diagnostics" FontSize="11" Opacity="0.6"/>
-                    </Grid>
-                </Expander.Header>
-
-                <StackPanel Spacing="6">
-                    <Grid ColumnSpacing="10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Button x:Name="CopyLogBtn" Grid.Column="0" CornerRadius="6" Padding="10,4" Click="OnCopyLogClick">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <SymbolIcon Symbol="Copy"/>
-                                <TextBlock Text="Copy Log" FontSize="12"/>
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="ClearLogBtn" Grid.Column="1" CornerRadius="6" Padding="10,4" Click="OnClearLogClick">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <SymbolIcon Symbol="Clear"/>
-                                <TextBlock Text="Clear" FontSize="12"/>
-                            </StackPanel>
-                        </Button>
-                        <CheckBox x:Name="VerboseSipTraceCheck" Grid.Column="2" Content="Verbose SIP Trace"
-                                  FontSize="12" IsChecked="False" MinWidth="0" Padding="4,0,0,0"
-                                  VerticalAlignment="Center" Click="OnVerboseSipTraceClick"/>
-                        <TextBlock x:Name="RtpDiagText" Grid.Column="3" Text="RTP: No active media"
-                                   FontFamily="Consolas" FontSize="11" Opacity="0.82"
-                                   VerticalAlignment="Center" HorizontalAlignment="Right"
-                                   TextTrimming="CharacterEllipsis"/>
-                    </Grid>
-                    <TextBox x:Name="DiagLogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
-                             Height="135" FontFamily="Consolas" FontSize="11" CornerRadius="6"
-                             ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             ScrollViewer.HorizontalScrollBarVisibility="Auto"/>
-                </StackPanel>
-            </Expander>
+            <!-- Row 3: Compact Status Strip (Diagnostics moved into Settings) -->
+            <Border x:Name="FooterStatusBar" Grid.Row="3" CornerRadius="6" Padding="10,6"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <TextBlock x:Name="FooterLogText"
+                           Text="Ready. Open Settings to configure SIP account &amp; Sidecar keys."
+                           Opacity="0.8" FontSize="12" TextTrimming="CharacterEllipsis"/>
+            </Border>
         </Grid>
     </Grid>
 </Window>

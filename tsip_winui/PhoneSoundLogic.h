@@ -451,4 +451,39 @@ private:
 	std::map<uint32_t, std::string> m_active_tags;
 };
 
+class MwiNotificationTracker {
+public:
+	void Reset() {
+		m_initialized = false;
+		m_last_new_count = 0;
+	}
+
+	bool ShouldNotify(bool notify_enabled, bool mwi_supported, int new_count) {
+		if (!mwi_supported)
+			return false;
+		if (new_count < 0)
+			new_count = 0;
+		// Treat the initial MWI snapshot at startup/connect separately so existing
+		// unread messages update the badge without firing a duplicate toast/chime.
+		if (!m_initialized) {
+			m_initialized = true;
+			m_last_new_count = new_count;
+			return false;
+		}
+		const bool should = notify_enabled && new_count > 0 && new_count > m_last_new_count;
+		m_last_new_count = new_count;
+		return should;
+	}
+
+	static int BadgeCount(bool mwi_supported, int new_count) {
+		return (mwi_supported && new_count > 0) ? new_count : 0;
+	}
+
+	int LastNewCount() const { return m_last_new_count; }
+
+private:
+	bool m_initialized{false};
+	int m_last_new_count{0};
+};
+
 } // namespace tsip_win32

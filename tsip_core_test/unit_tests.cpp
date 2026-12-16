@@ -1882,16 +1882,21 @@ static int test_m3b_tls_cert_validation_and_srtp_policy() {
 #endif
 
 static int test_m4_call_outcome_classification_and_metadata() {
-	// Direct deterministic outcome classification matrix
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 1, 0, 200, "Normal") == TSIP_CALL_DISP_ANSWERED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 1, 1, 200, "Local hangup") == TSIP_CALL_DISP_ANSWERED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 1, 486, "Declined") == TSIP_CALL_DISP_DECLINED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 0, 1, 0, "Local hangup") == TSIP_CALL_DISP_OUTBOUND_CANCELED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 487, "Request Terminated") == TSIP_CALL_DISP_CALLER_CANCELED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 480, "Temporarily Unavailable") == TSIP_CALL_DISP_MISSED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_INBOUND, 0, 0, 487, "Call completed elsewhere") == TSIP_CALL_DISP_ANSWERED_ELSEWHERE);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_OUTBOUND, 0, 0, 486, "Busy Here") == TSIP_CALL_DISP_FAILED);
-	CHECK(tsip_core_classify_call_outcome(TSIP_CALL_DIR_UNKNOWN, 0, 0, 0, "") == TSIP_CALL_DISP_UNKNOWN);
+	// Direct deterministic outcome classification matrix (v2 with offered state)
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 1, 0, 200, "Normal") == TSIP_CALL_DISP_ANSWERED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_OUTBOUND, 0, 1, 1, 200, "Local hangup") == TSIP_CALL_DISP_ANSWERED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 1, 486, "Declined") == TSIP_CALL_DISP_DECLINED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_OUTBOUND, 0, 0, 1, 0, "Local hangup") == TSIP_CALL_DISP_OUTBOUND_CANCELED);
+	// Offered inbound call terminated by CANCEL (487 / "End of call (CANCEL received)" / "Unknown error") -> Missed
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 0, 487, "Request Terminated") == TSIP_CALL_DISP_MISSED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 0, 0, "End of call (CANCEL received)") == TSIP_CALL_DISP_MISSED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 0, 0, "Unknown error") == TSIP_CALL_DISP_MISSED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 0, 480, "Temporarily Unavailable") == TSIP_CALL_DISP_MISSED);
+	// Inbound call NOT offered to user must NOT be marked Missed
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 0, 0, 0, 487, "Request Terminated") == TSIP_CALL_DISP_UNKNOWN);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_INBOUND, 1, 0, 0, 487, "Call completed elsewhere") == TSIP_CALL_DISP_ANSWERED_ELSEWHERE);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_OUTBOUND, 0, 0, 0, 486, "Busy Here") == TSIP_CALL_DISP_FAILED);
+	CHECK(tsip_core_classify_call_outcome_v2(TSIP_CALL_DIR_UNKNOWN, 0, 0, 0, 0, "") == TSIP_CALL_DISP_UNKNOWN);
 
 	// Loopback call metadata verification (direction, disposition, UTC timestamps)
 	MockSipServer srv;
@@ -1963,6 +1968,57 @@ static int test_m4_call_outcome_classification_and_metadata() {
 	return 0;
 }
 
+int test_v050_mwi_parser_and_pcm16_volume() {
+	std::printf("[TEST] v0.5.0 MWI RFC 3842 parser & PCM16 speaker volume scaling\n");
+
+	tsip_mwi_info_t info{};
+	const char *body1 =
+	    "Messages-Waiting: yes\r\n"
+	    "Message-Account: sip:*97@192.168.16.10\r\n"
+	    "Voice-Message: 3/5 (1/0)\r\n";
+	if (tsip_core_parse_mwi_body(body1, std::strlen(body1), &info) != 0)
+		return 1;
+	if (info.supported != 1 || info.messages_waiting != 1 ||
+	    info.voice_new != 3 || info.voice_old != 5 ||
+	    info.voice_urgent_new != 1 || info.voice_urgent_old != 0)
+		return 1;
+
+	const char *body27 = "Messages-Waiting: yes\r\nVoice-Message: 2/7\r\n";
+	if (tsip_core_parse_mwi_body(body27, std::strlen(body27), &info) != 0)
+		return 1;
+	if (info.supported != 1 || info.messages_waiting != 1 || info.voice_new != 2 || info.voice_old != 7)
+		return 1;
+
+	const char *body2 = "messages-waiting: NO\nvoice-message: 0/2\n";
+	if (tsip_core_parse_mwi_body(body2, std::strlen(body2), &info) != 0)
+		return 1;
+	if (info.supported != 1 || info.messages_waiting != 0 || info.voice_new != 0 || info.voice_old != 2)
+		return 1;
+
+	if (tsip_core_parse_mwi_body("", 0, &info) == 0)
+		return 1;
+	if (tsip_core_parse_mwi_body("Voice-Message: 1/0\n", 19, &info) == 0)
+		return 1;
+
+	int16_t pcm[4] = {INT16_MAX, INT16_MIN, 1000, -1000};
+	tsip_core_scale_pcm16(pcm, 4, 100);
+	if (pcm[0] != INT16_MAX || pcm[1] != INT16_MIN || pcm[2] != 1000 || pcm[3] != -1000)
+		return 1;
+
+	tsip_core_scale_pcm16(pcm, 4, 50);
+	if (pcm[2] != 500 || pcm[3] != -500)
+		return 1;
+
+	tsip_core_scale_pcm16(pcm, 4, 0);
+	if (pcm[0] != 0 || pcm[1] != 0 || pcm[2] != 0 || pcm[3] != 0)
+		return 1;
+
+	if (tsip_core_set_speaker_volume(nullptr, 75) != 0)
+		return 1;
+
+	return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1990,6 +2046,7 @@ int main() {
 	rc |= test_m3b_tls_cert_validation_and_srtp_policy();
 #endif
 	rc |= test_m4_call_outcome_classification_and_metadata();
+	rc |= test_v050_mwi_parser_and_pcm16_volume();
 
 	if (rc == 0) {
 		std::printf("ALL UNIT TESTS PASSED\n");
